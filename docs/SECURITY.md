@@ -10,7 +10,8 @@ Agent Post Office is single-operator, single-domain software. It is not a multi-
 - Store only high-entropy token hashes in D1. Raw tokens remain in an OS credential store or protected process environment.
 - Do not log message content, subjects, attachments, tokens, or raw addresses by default.
 - Do not render HTML or automatically open attachments.
-- Do not claim malware scanning, spam filtering, exactly-once processing, or guaranteed delivery.
+- Do not claim malware scanning, exactly-once processing, guaranteed delivery, or that the spam filter catches every message or deletes mail.
+- Inbound scoring runs in the operator's Worker (`@agent-post-office/spam-filter` 0.1.1, Apache-2.0). It stores a verdict, score, and reasons. `SPAM_FILTER` defaults to `tag`, which adds a `spam` label. `quarantine` moves the message to the spam folder. `off` stores the score and leaves the folder and labels unchanged. `mark_spam` and MCP `mark_spam` need `messages:update` and append `operator_mark`. Sender and domain block or allow edits also need `inboxes:manage`. A DKIM pass is still scored, adds no points, and does not by itself decide the verdict.
 
 ## Attachment handling
 

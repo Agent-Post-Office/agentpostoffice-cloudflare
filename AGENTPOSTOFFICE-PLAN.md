@@ -345,7 +345,8 @@ Raw messages, full parsed bodies, and attachments remain indefinitely until expl
 - Do not render active HTML or SVG. HTML retrieval and attachment download are explicit.
 - Do not log subjects, bodies, attachment content, bearer tokens, or raw email addresses in application logs by default. Prefer generated IDs.
 - Do not accept browser credentials via query strings. No browser UI or permissive CORS policy is required.
-- Do not advertise malware scanning, spam filtering, guaranteed delivery, or exactly-once message handling.
+- Do not advertise malware scanning, guaranteed delivery, exactly-once message handling, or a spam filter that catches every message or deletes mail.
+- Inbound scoring runs in the operator's Worker with `@agent-post-office/spam-filter` 0.1.1 (Apache-2.0). It stores a verdict, score, and reasons, can add a `spam` label or move mail to the spam folder, and does not delete or silently drop mail, including mail that passed DKIM.
 
 There is no Agent Post Office-operated central service. Message bodies and attachments are stored in the operator's Cloudflare account. Cloudflare necessarily processes the mail and currently retains per-event Email Service analytics for 31 days, including sender, recipient, subject, message ID, status, and error details. Documentation must disclose this platform metadata boundary instead of claiming that no third party receives message data.
 
@@ -389,6 +390,7 @@ Run and document the fourteen mandatory gates above in a temporary domain or sub
 - Transactional send and reply through Cloudflare Email Sending.
 - Domain-wide scoped bearer tokens administered through Wrangler D1 SQL.
 - REST API, OpenAPI document, CLI, MCP tools, and curl examples.
+- Inbound spam scoring in the operator's Worker: a verdict, score, and reasons, a `spam` label or spam folder, and operator marks. Messages stay stored.
 
 ### Deferred or explicitly out of MVP
 
@@ -399,8 +401,7 @@ Run and document the fourteen mandatory gates above in a temporary domain or sub
 - Automatic retention and cleanup.
 - Application-level outbound quotas, per-recipient limits, and auto-reply loop protection.
 - Runtime delivery-status synchronization from Cloudflare GraphQL.
-- Attachment-safety pipeline: optional pluggable malware scanning, archive-bomb and recursive-archive limits, declared-type versus magic-byte checks, dangerous-extension policy, password-protected/archive handling, quarantine state, scan-result provenance/versioning, and operator-controlled release/delete workflows. Scanning must run asynchronously with strict CPU, memory, byte, and timeout bounds; attachments remain private and `untrusted_content: true` even after a clean result. The default safe behavior continues to expose metadata first, require explicit download, force attachment disposition plus `nosniff`/sandbox/no-store headers, save with restrictive permissions, and never auto-open or execute content.
-- Spam scoring and spam-folder behavior.
+- Attachment-safety pipeline: optional pluggable malware scanning, archive-bomb and recursive-archive limits, declared-type versus magic-byte checks, dangerous-extension policy, password-protected/archive handling, attachment quarantine state, scan-result provenance/versioning, and operator-controlled release/delete workflows. Scanning must run asynchronously with strict CPU, memory, byte, and timeout bounds; attachments remain private and `untrusted_content: true` even after a clean result. The default safe behavior continues to expose metadata first, require explicit download, force attachment disposition plus `nosniff`/sandbox/no-store headers, save with restrictive permissions, and never auto-open or execute content.
 - Thread-list APIs, drafts, forwarding, reply-all, full-text search, and advanced labels.
 - Backup/restore tooling.
 - Storage-usage reporting and hard storage quotas.
