@@ -60,7 +60,7 @@ A Wrangler login works for this command. A custom token used only for `dns:insta
 
 The catch-all is set before Email Routing is enabled.
 
-1. It sets the catch-all matcher to the deployed Worker and enables the rule, with `PUT /zones/{zone_id}/email/routing/rules/catch_all`. It never writes a `drop` action. If that update fails, or the rule does not read back as that Worker, the command stops and does not enable Email Routing.
+1. It sets the catch-all matcher to the deployed Worker and enables the rule, with `PUT /zones/{zone_id}/email/routing/rules/catch_all`, then confirms the rule with a GET. It never writes a `drop` action. If that update fails, or the GET is not that Worker, the command stops and does not enable Email Routing. The Worker name is `--worker-name`, or the `name` in `packages/worker/wrangler.jsonc` from `config:generate`. On a zone that already has Email Routing and explicit routing rules, a drop or disabled catch-all is left unchanged unless you pass `--set-catch-all`.
 2. It enables Email Routing with `POST /zones/{zone_id}/email/routing/dns`. Cloudflare adds and locks that zone's MX and SPF records. With `--replace-existing-auth`, a single differing apex SPF record is updated in place before this call. If the enable call leaves more than one apex SPF record, the command fails and does not delete either record.
 3. It creates the Email Sending subdomain with `POST /zones/{zone_id}/email/sending/subdomains`.
 4. It publishes bounce MX, bounce SPF, DKIM, and DMARC when those records are missing. DMARC is created only when the zone has none. An existing SPF or DMARC record is kept unless you pass `--replace-existing-auth`. That flag updates the existing record in place. It still does not delete anything.
