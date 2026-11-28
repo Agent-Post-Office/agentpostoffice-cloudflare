@@ -4,7 +4,7 @@
 
 Use Node.js 20+ and npm, a domain whose Cloudflare zone name is the mail domain (for example `example.com`), and a Cloudflare account with Workers Paid and Email Sending eligibility. Authenticate with `npx wrangler login`, or with a scoped API token in `CLOUDFLARE_API_TOKEN`. Keep credentials out of chat and source files.
 
-`npm run dns:install` is the default email DNS setup. It enables Email Routing, points the catch-all at the deployed Worker, onboards Email Sending, and creates any sending DNS records that are still missing. Deploy the Worker and create at least one inbox before running it.
+`npm run dns:install` is the default email DNS setup. It points the catch-all at the deployed Worker before enabling Email Routing, onboards Email Sending, and creates any sending DNS records that are still missing. Deploy the Worker and create at least one inbox before running it.
 
 ### Commands
 
@@ -58,8 +58,10 @@ A Wrangler login works for this command. A custom token used only for `dns:insta
 
 ### What the DNS command changes
 
-1. It enables Email Routing with `POST /zones/{zone_id}/email/routing/dns`. Cloudflare adds and locks that zone's MX and SPF records.
-2. It sets the catch-all matcher to the deployed Worker and enables the rule. It never writes a `drop` action. If the rule is still not that Worker afterward, the command fails and tells you inbound mail is not safe to use.
+The catch-all is set before Email Routing is enabled.
+
+1. It sets the catch-all matcher to the deployed Worker and enables the rule, with `PUT /zones/{zone_id}/email/routing/rules/catch_all`. It never writes a `drop` action. If that update fails, or the rule does not read back as that Worker, the command stops and does not enable Email Routing.
+2. It enables Email Routing with `POST /zones/{zone_id}/email/routing/dns`. Cloudflare adds and locks that zone's MX and SPF records. With `--replace-existing-auth`, a single differing apex SPF record is updated in place before this call. If the enable call leaves more than one apex SPF record, the command fails and does not delete either record.
 3. It creates the Email Sending subdomain with `POST /zones/{zone_id}/email/sending/subdomains`.
 4. It publishes bounce MX, bounce SPF, DKIM, and DMARC when those records are missing. DMARC is created only when the zone has none. An existing SPF or DMARC record is kept unless you pass `--replace-existing-auth`. That flag updates the existing record in place. It still does not delete anything.
 
@@ -86,7 +88,7 @@ On a new zone that has no MX, SPF, or DMARC records, four steps stay manual:
 Two further steps apply only when the zone already has mail records:
 
 5. If a non-Cloudflare MX record exists, delete it yourself and re-run. The installer will not delete it, and it will not enable Email Routing while that MX remains.
-6. If the zone's SPF record must become Cloudflare's routing SPF, re-run with `--replace-existing-auth`. Until then the existing SPF and DMARC records stay as they are.
+6. If the zone's SPF record must become Cloudflare's routing SPF, re-run with `--replace-existing-auth`. That updates the one existing apex SPF record in place before Email Routing is enabled. Until then the existing SPF and DMARC records stay as they are. If enable leaves two apex SPF records, remove the extra one yourself and re-run.
 
 API scope checks, the Python `urllib` HTTP 403, migration, and MCP setup stay in the [installation reference](./INSTALL-REFERENCE.md). The dashboard fallback is [Path A](./INSTALL-REFERENCE.md#path-a---manual-dashboard). Working delivery does not complete the [Phase 0 proof matrix](./PHASE-0.md).
 

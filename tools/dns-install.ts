@@ -187,7 +187,7 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
     if (existingSpf.length > 1) {
       blockers.push("Refusing to enable Email Routing while more than one SPF record exists at the zone apex. This installer does not delete DNS records.");
     } else if (existingSpf.length === 1 && routingSpf.length > 0 && !spfMatches && !replaceExistingAuth) {
-      blockers.push("Refusing to enable Email Routing because the existing SPF record differs from Cloudflare's routing SPF. Re-run with --replace-existing-auth to let Email Routing add and lock its SPF. This installer does not delete the existing record.");
+      blockers.push("Refusing to enable Email Routing because the existing SPF record differs from Cloudflare's routing SPF. Re-run with --replace-existing-auth to update that record in place before Email Routing is enabled. This installer does not delete the existing record.");
     }
   }
 
@@ -207,11 +207,11 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
     "Documented create-subdomain responses omit DNS records. Missing records are created through the DNS records API. Records already present and correct are skipped.",
     "",
   ];
-  if (!routingEnabled) lines.push(`Enable Email Routing on ${mailDomain}. Cloudflare adds and locks the MX and SPF records from GET /zones/{zone_id}/email/routing/dns.`);
+  if (workerTarget(currentCatchAll) === workerName) lines.push(`Skip catch-all: it already targets Worker ${workerName}.`);
+  else lines.push(`Set the catch-all to Worker ${workerName} before Email Routing is enabled${currentCatchAll?.actions.some((action) => action.type === "drop") ? " (replacing drop)" : ""}. A drop rule is never written.`);
+  if (!routingEnabled) lines.push(`Then enable Email Routing on ${mailDomain}. Cloudflare adds and locks the MX and SPF records from GET /zones/{zone_id}/email/routing/dns.`);
   else lines.push("Skip Email Routing enable: it is already enabled.");
   for (const record of routingRecords) lines.push(`  routing ${record.type} ${recordFqdn(record.name, zone.name)} ${shownContent(record)}`);
-  if (workerTarget(currentCatchAll) === workerName) lines.push(`Skip catch-all: it already targets Worker ${workerName}.`);
-  else lines.push(`Set the catch-all to Worker ${workerName}${currentCatchAll?.actions.some((action) => action.type === "drop") ? " (replacing drop)" : ""}. A drop rule is never written.`);
   if (existingSubdomain?.enabled) lines.push(`Skip sending subdomain create: ${mailDomain} is already enabled.`);
   else lines.push(`Create sending subdomain ${mailDomain}.`);
   const previewActions = reconcileSendingDns({ desired: previewRecords, existing: zoneDns, zoneName: zone.name, replaceExistingAuth });
@@ -229,11 +229,6 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
     return { ok: blockers.length === 0, text: `${plan}${tail}`, credentialSource: credential.credentialSource };
   }
 
-  let routingNow = routingEnabled;
-  if (!routingNow) {
-    await api.post(`/zones/${zone.id}/email/routing/dns`, { name: zone.name });
-    routingNow = true;
-  }
   let catchAllNow = currentCatchAll;
   if (workerTarget(catchAllNow) !== workerName) {
     try {
@@ -246,10 +241,12 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
       catchAllNow = parseCatchAll(updated.body?.result);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new InstallError(`${message} Email Routing may already be enabled, and the catch-all is not confirmed as the Worker. Inbound mail is not safe to use until that rule is an enabled worker action.`);
+      const note = routingEnabled
+        ? "Email Routing was already enabled. Inbound mail is not safe to use until the catch-all is an enabled Worker action."
+        : "Email Routing was not enabled.";
+      return { ok: false, text: `${plan}\n\n${message} ${note}`, credentialSource: credential.credentialSource };
     }
   }
-  const applied: string[] = [plan, ""];
   if (workerTarget(catchAllNow) !== workerName) {
     const delivery = twoWayDeliveryCheck({
       mailDomain,
@@ -260,9 +257,50 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
       existing: [],
       zoneName: zone.name,
     });
-    applied.push("Catch-all update did not leave an enabled Worker rule. Inbound mail is not safe to use.");
-    applied.push(...delivery.lines);
-    return { ok: false, text: applied.join("\n"), credentialSource: credential.credentialSource };
+    const note = routingEnabled
+      ? "Email Routing was already enabled. Inbound mail is not safe to use until the catch-all is an enabled Worker action."
+      : "Email Routing was not enabled.";
+    return {
+      ok: false,
+      text: [`${plan}\n`, `Catch-all update did not leave an enabled Worker rule. ${note}`, ...delivery.lines].join("\n"),
+      credentialSource: credential.credentialSource,
+    };
+  }
+
+  let routingNow = routingEnabled;
+  const applied: string[] = [plan, ""];
+  if (!routingNow) {
+    const routingSpf = routingRecords.find((record) => authKind(record, zone.name) === "spf" && recordFqdn(record.name, zone.name) === zone.name);
+    const before = apexSpfRecords(zoneDns, zone.name);
+    if (replaceExistingAuth && routingSpf && before.length === 1 && before[0] && !sameRecord(routingSpf, before[0], zone.name)) {
+      await patchApexSpf(api, zone.id, zone.name, before[0], routingSpf);
+      applied.push(`Updated TXT ${zone.name} because --replace-existing-auth was set.`);
+    }
+    await api.post(`/zones/${zone.id}/email/routing/dns`, { name: zone.name });
+    routingNow = true;
+    const after = apexSpfRecords(await listDns(api, zone.id), zone.name);
+    if (after.length > 1) {
+      return {
+        ok: false,
+        text: `${applied.join("\n")}\nEmail Routing left more than one SPF record at ${zone.name} (${after.map((record) => record.content).join("; ")}). This installer does not delete DNS records. Remove the extra SPF yourself, then re-run.`,
+        credentialSource: credential.credentialSource,
+      };
+    }
+    if (routingSpf && after.length === 1 && after[0] && !sameRecord(routingSpf, after[0], zone.name)) {
+      if (!replaceExistingAuth) {
+        return {
+          ok: false,
+          text: `${applied.join("\n")}\nThe apex SPF record still differs from Cloudflare's routing SPF. Re-run with --replace-existing-auth to update it in place. This installer does not delete DNS records.`,
+          credentialSource: credential.credentialSource,
+        };
+      }
+      await patchApexSpf(api, zone.id, zone.name, after[0], routingSpf);
+      applied.push(`Updated TXT ${zone.name} because --replace-existing-auth was set.`);
+    }
+    if (routingSpf && after.length === 0) {
+      await api.post(`/zones/${zone.id}/dns_records`, dnsWriteBody(routingSpf, zone.name));
+      applied.push(`Created TXT ${zone.name}`);
+    }
   }
 
   let subdomain = existingSubdomain ?? null;
@@ -271,15 +309,15 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
     const created = await api.post(`/zones/${zone.id}/email/sending/subdomains`, { name: mailDomain });
     createBody = created.body;
     const tag = typeof created.body?.result?.tag === "string" ? created.body.result.tag : "";
-    assertIdentifier(tag, "sending subdomain id");
+    assertSubdomainTag(tag);
     subdomain = { tag, name: mailDomain, enabled: created.body?.result?.enabled !== false };
   }
   const returned = recordsFromSubdomainCreate(createBody);
   let desired = returned;
   if (!desired) {
     if (!subdomain) throw new InstallError("Sending subdomain was not created.");
-    assertIdentifier(subdomain.tag, "sending subdomain id");
-    desired = compactRecords((await api.get(`/zones/${zone.id}/email/sending/subdomains/${subdomain.tag}/dns`)).body?.result);
+    assertSubdomainTag(subdomain.tag);
+    desired = compactRecords(await listPages(api, `/zones/${zone.id}/email/sending/subdomains/${encodeURIComponent(subdomain.tag)}/dns`));
   }
   let latestDns = await listDns(api, zone.id);
   const actions = reconcileSendingDns({ desired, existing: latestDns, zoneName: zone.name, replaceExistingAuth });
@@ -510,12 +548,37 @@ async function listDns(api: CfClient, zoneId: string): Promise<DnsRecord[]> {
   return records;
 }
 
+function apexSpfRecords(records: DnsRecord[], zoneName: string): DnsRecord[] {
+  return records.filter((record) => authKind(record, zoneName) === "spf" && recordFqdn(record.name, zoneName) === zoneName.toLowerCase());
+}
+
+async function patchApexSpf(api: CfClient, zoneId: string, zoneName: string, existing: DnsRecord, desired: DnsRecord): Promise<void> {
+  if (!existing.id) throw new InstallError("Refusing to overwrite the apex SPF record without a DNS record id.");
+  assertIdentifier(existing.id, "DNS record id");
+  await api.patch(`/zones/${zoneId}/dns_records/${existing.id}`, dnsWriteBody(desired, zoneName));
+}
+
+async function listPages(api: CfClient, path: string): Promise<unknown[]> {
+  const rows: unknown[] = [];
+  const joiner = path.includes("?") ? "&" : "?";
+  for (let page = 1; page <= 50; page += 1) {
+    const response = await api.get(`${path}${joiner}per_page=100&page=${page}`);
+    const batch = Array.isArray(response.body?.result) ? response.body.result : [];
+    rows.push(...batch);
+    const reported = response.body?.result_info?.total_pages;
+    const total = typeof reported === "number" && reported > 0 ? reported : 1;
+    if (page >= total) break;
+  }
+  return rows;
+}
+
 async function listSubdomains(api: CfClient, zoneId: string): Promise<SubdomainRow[]> {
-  const response = await api.get(`/zones/${zoneId}/email/sending/subdomains`);
-  const rows = Array.isArray(response.body?.result) ? response.body.result : [];
-  return rows.flatMap((item: { tag?: unknown; name?: unknown; enabled?: unknown }) => {
-    if (typeof item.tag !== "string" || typeof item.name !== "string") return [];
-    return [{ tag: item.tag, name: item.name, enabled: item.enabled === true }];
+  const rows = await listPages(api, `/zones/${zoneId}/email/sending/subdomains`);
+  return rows.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as { tag?: unknown; name?: unknown; enabled?: unknown };
+    if (typeof row.tag !== "string" || typeof row.name !== "string") return [];
+    return [{ tag: row.tag, name: row.name, enabled: row.enabled === true }];
   });
 }
 
@@ -559,6 +622,12 @@ function assertWorkerName(value: string): void {
 
 function assertIdentifier(value: string, label: string): void {
   if (!/^[a-f0-9]{32}$/.test(value)) throw new InstallError(`Unexpected ${label} from Cloudflare.`);
+}
+
+function assertSubdomainTag(value: string): void {
+  // SubdomainCreateResponse.tag is a string with maxLength 32 and no hex pattern.
+  // https://developers.cloudflare.com/api/resources/email_sending/subresources/subdomains/methods/create/
+  if (!/^[\w-]{1,32}$/.test(value)) throw new InstallError("Unexpected sending subdomain id from Cloudflare.");
 }
 
 interface CfResponse {

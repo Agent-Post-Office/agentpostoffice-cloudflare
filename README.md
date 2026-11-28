@@ -144,13 +144,13 @@ The scoring core is the npm package `@agent-post-office/spam-filter` 0.1.1 (Apac
 
 Do not run this against an account until you have reviewed [docs/INSTALL.md](./docs/INSTALL.md) and [docs/PHASE-0.md](./docs/PHASE-0.md).
 
-The default email DNS setup is Path B, `npm run dns:install`. It enables Email Routing, sets the catch-all Worker rule, onboards Email Sending, and creates missing sending records. `--dry-run` prints the plan and writes nothing. The manual dashboard remains available as Path A in the installation reference. Manual entry of generated DKIM records is not the setup path, because Cloudflare generates the DKIM key.
+The default email DNS setup is Path B, `npm run dns:install`. It sets the catch-all Worker rule before enabling Email Routing, onboards Email Sending, and creates missing sending records. `--dry-run` prints the plan and writes nothing. The manual dashboard remains available as Path A in the installation reference. Manual entry of generated DKIM records is not the setup path, because Cloudflare generates the DKIM key. The mail domain is the zone name.
 
 ```bash
-npm run config:generate -- --mail-domain mail.example.com
+npm run config:generate -- --mail-domain example.com
 ```
 
-The helper authenticates Wrangler, inspects/reuses or creates D1, R2, Queue, and DLQ resources, writes the ignored `packages/worker/wrangler.jsonc`, and applies migrations. It does not activate MX or routing. After deploy and the first inbox, review and apply email DNS with:
+The helper authenticates Wrangler, inspects/reuses or creates D1, R2, Queue, and DLQ resources, writes the ignored `packages/worker/wrangler.jsonc`, and applies migrations. It does not activate MX or routing. After deploy and the first inbox, review and apply email DNS for that same zone:
 
 ```bash
 npm run dns:install -- --mail-domain example.com --dry-run
