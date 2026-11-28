@@ -1,0 +1,453 @@
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  installEmailDns,
+  oauthTokenFromToml,
+  reconcileSendingDns,
+  recordsFromSubdomainCreate,
+  twoWayDeliveryCheck,
+  wranglerOauthConfigPath,
+  type CatchAllRule,
+  type DnsRecord,
+} from "../tools/dns-install.js";
+
+const ZONE_ID = "00000000000000000000000000000001";
+const ACCOUNT_ID = "00000000000000000000000000000002";
+const SUBDOMAIN_ID = "aabbccdd11223344aabbccdd11223344";
+const TOKEN = "cf-test-token";
+
+const ROUTING_RECORDS: DnsRecord[] = [
+  { type: "MX", name: "example.com", content: "route1.mx.cloudflare.net", priority: 10, ttl: 1 },
+  { type: "MX", name: "example.com", content: "route2.mx.cloudflare.net", priority: 20, ttl: 1 },
+  { type: "TXT", name: "example.com", content: "v=spf1 include:_spf.mx.cloudflare.net ~all", ttl: 1 },
+];
+
+const SENDING_RECORDS: DnsRecord[] = [
+  { type: "MX", name: "cf-bounce.example.com", content: "route1.mx.cloudflare.net", priority: 10, ttl: 1 },
+  { type: "MX", name: "cf-bounce.example.com", content: "route2.mx.cloudflare.net", priority: 20, ttl: 1 },
+  { type: "MX", name: "cf-bounce.example.com", content: "route3.mx.cloudflare.net", priority: 30, ttl: 1 },
+  { type: "TXT", name: "cf-bounce.example.com", content: "v=spf1 include:_spf.mx.cloudflare.net ~all", ttl: 1 },
+  { type: "TXT", name: "cf-bounce._domainkey.example.com", content: "v=DKIM1; p=aaaa", ttl: 1 },
+  { type: "TXT", name: "_dmarc.example.com", content: "v=DMARC1; p=none", ttl: 1 },
+];
+
+const DOCUMENTED_CREATE_RESPONSE = {
+  success: true,
+  errors: [],
+  messages: [],
+  result: {
+    enabled: true,
+    name: "example.com",
+    tag: SUBDOMAIN_ID,
+    created: "2014-01-02T02:20:00Z",
+    dkim_selector: "cf-bounce",
+    drop_suppressed_recipients: false,
+    modified: "2014-01-02T02:20:00Z",
+    preview_enabled: true,
+    return_path_domain: "cf-bounce.example.com",
+  },
+};
+
+function envelope(result: unknown, resultInfo?: Record<string, number>) {
+  return {
+    success: true,
+    errors: [],
+    messages: [],
+    result,
+    ...(resultInfo ? { result_info: resultInfo } : {}),
+  };
+}
+
+function catchAll(type: string, enabled = true): CatchAllRule {
+  return {
+    enabled,
+    matchers: [{ type: "all" }],
+    actions: [{ type, value: type === "worker" ? ["agentpostoffice"] : ["drop"] }],
+  };
+}
+
+describe("installation docs", () => {
+  it("tells a new user the default command, permissions, and remaining manual steps", async () => {
+    const install = await readFile("docs/INSTALL.md", "utf8");
+    const reference = await readFile("docs/INSTALL-REFERENCE.md", "utf8");
+    const packageDocument = JSON.parse(await readFile("package.json", "utf8")) as { scripts?: Record<string, string> };
+    expect(packageDocument.scripts?.["dns:install"]).toBe("tsx tools/dns-install.ts");
+    expect(install).toContain("npm run dns:install -- --mail-domain example.com --dry-run");
+    expect(install).toContain("npm run dns:install -- --mail-domain example.com");
+    expect(install).toContain("Email Sending: Edit");
+    expect(install).toContain("DNS: Edit");
+    expect(install).toContain("DNS: Read");
+    expect(install).toContain("Zone Settings: Edit");
+    expect(install).toContain("Email Routing Rules: Edit");
+    expect(install).toContain("--replace-existing-auth");
+    expect(install).toContain("does not delete DNS records");
+    expect(install).toContain("https://developers.cloudflare.com/api/resources/email_sending/subresources/subdomains/methods/create/");
+    expect(install).toContain("messages list --direction inbound --state unprocessed");
+    expect(reference).toContain("does not include DNS records");
+    expect(reference).toContain("npm run dns:install -- --mail-domain \"$MAIL_DOMAIN\" --dry-run");
+  });
+});
+
+describe("Email Sending create-subdomain response", () => {
+  it("treats the documented subdomain object as having no DNS records", () => {
+    expect(recordsFromSubdomainCreate(DOCUMENTED_CREATE_RESPONSE)).toBeNull();
+  });
+
+  it("returns records when a create response includes them", () => {
+    const withRecords = {
+      ...DOCUMENTED_CREATE_RESPONSE,
+      result: { ...DOCUMENTED_CREATE_RESPONSE.result, records: SENDING_RECORDS },
+    };
+    expect(recordsFromSubdomainCreate(withRecords)).toEqual(SENDING_RECORDS);
+  });
+});
+
+describe("sending DNS reconciliation", () => {
+  it("creates missing records and skips exact matches on a re-run", () => {
+    const first = reconcileSendingDns({
+      desired: SENDING_RECORDS,
+      existing: [],
+      zoneName: "example.com",
+      replaceExistingAuth: false,
+    });
+    expect(first.filter((action) => action.kind === "create-dns")).toHaveLength(SENDING_RECORDS.length);
+    expect(first.some((action) => action.kind === "delete-dns")).toBe(false);
+
+    const second = reconcileSendingDns({
+      desired: SENDING_RECORDS,
+      existing: SENDING_RECORDS,
+      zoneName: "example.com",
+      replaceExistingAuth: false,
+    });
+    expect(second.every((action) => action.kind === "skip-dns")).toBe(true);
+    expect(second.some((action) => action.kind === "delete-dns")).toBe(false);
+  });
+
+  it("keeps an existing DMARC or SPF record unless replace is explicit", () => {
+    const existing: DnsRecord[] = [
+      { id: "spf1", type: "TXT", name: "cf-bounce.example.com", content: "v=spf1 include:_spf.google.com ~all", ttl: 1 },
+      { id: "dmarc1", type: "TXT", name: "_dmarc.example.com", content: "v=DMARC1; p=reject; rua=mailto:dmarc@example.com", ttl: 1 },
+    ];
+    const kept = reconcileSendingDns({
+      desired: SENDING_RECORDS,
+      existing,
+      zoneName: "example.com",
+      replaceExistingAuth: false,
+    });
+    expect(kept.filter((action) => action.kind === "keep-existing-auth").map((action) => action.record.name).sort()).toEqual([
+      "_dmarc.example.com",
+      "cf-bounce.example.com",
+    ]);
+    expect(kept.some((action) => action.kind === "create-dns" && action.record.name === "_dmarc.example.com")).toBe(false);
+    expect(kept.some((action) => action.kind === "patch-dns")).toBe(false);
+    expect(kept.some((action) => action.kind === "delete-dns")).toBe(false);
+
+    const replaced = reconcileSendingDns({
+      desired: SENDING_RECORDS,
+      existing,
+      zoneName: "example.com",
+      replaceExistingAuth: true,
+    });
+    expect(replaced.filter((action) => action.kind === "patch-dns")).toHaveLength(2);
+    expect(replaced.some((action) => action.kind === "delete-dns")).toBe(false);
+  });
+
+  it("does not add a second TXT at a DKIM name that already has different content", () => {
+    const actions = reconcileSendingDns({
+      desired: SENDING_RECORDS,
+      existing: [{ type: "TXT", name: "cf-bounce._domainkey.example.com", content: "v=DKIM1; p=bbbb", ttl: 1 }],
+      zoneName: "example.com",
+      replaceExistingAuth: false,
+    });
+    const dkim = actions.find((action) => action.record.name === "cf-bounce._domainkey.example.com");
+    expect(dkim?.kind).toBe("conflict-dns");
+    expect(actions.some((action) => action.kind === "delete-dns")).toBe(false);
+  });
+});
+
+describe("two-way delivery check", () => {
+  it("fails closed when the catch-all would drop mail", () => {
+    const result = twoWayDeliveryCheck({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      catchAll: catchAll("drop"),
+      sendingEnabled: true,
+      desired: SENDING_RECORDS,
+      existing: SENDING_RECORDS,
+      zoneName: "example.com",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.lines.join("\n")).toMatch(/drop/i);
+  });
+
+  it("passes when the Worker catch-all is enabled and prints the existing CLI proof", () => {
+    const result = twoWayDeliveryCheck({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      catchAll: catchAll("worker"),
+      sendingEnabled: true,
+      desired: SENDING_RECORDS,
+      existing: SENDING_RECORDS,
+      zoneName: "example.com",
+    });
+    expect(result.ok).toBe(true);
+    const text = result.lines.join("\n");
+    expect(text).toContain("messages list --direction inbound --state unprocessed");
+    expect(text).toContain("messages ack <message-id>");
+    expect(text).toContain('reply <message-id> --text "Installation test reply"');
+    expect(text).toMatch(/does not send mail/i);
+  });
+});
+
+describe("Wrangler or token credential", () => {
+  it("reads a quoted oauth_token and prefers the legacy Wrangler directory when it exists", () => {
+    expect(oauthTokenFromToml('oauth_token = "oauth-test-value"\nexpiration_time = "2026-01-01T00:00:00Z"\n')).toBe("oauth-test-value");
+    expect(wranglerOauthConfigPath("/home/operator", undefined, true)).toBe("/home/operator/.wrangler/config/default.toml");
+    expect(wranglerOauthConfigPath("/home/operator", undefined, false)).toBe("/home/operator/.config/.wrangler/config/default.toml");
+    expect(wranglerOauthConfigPath("/home/operator", "/xdg", false)).toBe("/xdg/.wrangler/config/default.toml");
+  });
+
+  it("loads the token from a Wrangler login file without printing it", async () => {
+    const home = await mkdtemp(join(tmpdir(), "apo-dns-"));
+    const configDir = join(home, ".config", ".wrangler", "config");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(join(configDir, "default.toml"), 'oauth_token = "oauth-test-value"\n', { mode: 0o600 });
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: true,
+      credentialSource: { home, env: {}, legacyDirExists: false },
+      fetchImpl: mockFetch({ createReturnsRecords: false, dnsAlreadyPresent: false }, calls),
+      onPlan: () => undefined,
+    });
+    expect(result.credentialSource).toBe("wrangler-login");
+    expect(result.text.includes("oauth-test-value")).toBe(false);
+    expect(calls.some((call) => call.includes("oauth-test-value"))).toBe(false);
+  });
+});
+
+describe("dns installer", () => {
+  it("prints the plan and performs no writes on --dry-run", async () => {
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: true,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: false, dnsAlreadyPresent: false }, calls),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain("Mail domain: example.com");
+    expect(result.text).toContain("dry-run");
+    expect(result.text).toContain("Email Sending: Edit");
+    expect(result.text).toContain("does not delete DNS records");
+    expect(calls.some((call) => call.startsWith("POST /zones/") && call.includes("/email/sending/subdomains/preview"))).toBe(true);
+    expect(mutatingCalls(calls)).toEqual([]);
+  });
+
+  it("creates missing sending records from GET dns when create returns no records", async () => {
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: false, dnsAlreadyPresent: false }, calls),
+    });
+    expect(result.ok).toBe(true);
+    expect(calls.filter((call) => call.startsWith("POST /zones/") && call.includes("/email/routing/dns"))).toHaveLength(1);
+    expect(calls.filter((call) => call.startsWith("PUT ") && call.includes("/rules/catch_all"))).toHaveLength(1);
+    expect(calls.filter((call) => call.startsWith(`POST /zones/${ZONE_ID}/email/sending/subdomains `))).toHaveLength(1);
+    expect(calls.some((call) => call.startsWith(`GET /zones/${ZONE_ID}/email/sending/subdomains/${SUBDOMAIN_ID}/dns`))).toBe(true);
+    const created = calls.filter((call) => call.startsWith("POST /zones/" + ZONE_ID + "/dns_records "));
+    expect(created).toHaveLength(SENDING_RECORDS.length);
+    expect(created.some((call) => call.includes("v=DKIM1; p=real"))).toBe(true);
+    expect(created.some((call) => call.includes("v=DKIM1; p=preview"))).toBe(false);
+    expect(calls.some((call) => call.startsWith("DELETE "))).toBe(false);
+    expect(result.text).toContain("messages list --direction inbound --state unprocessed");
+    expect(result.text.includes(TOKEN)).toBe(false);
+  });
+
+  it("creates records returned by create when they are missing, and skips them when create already wrote them", async () => {
+    const missing: string[] = [];
+    const missingResult = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: true, dnsAlreadyPresent: false }, missing),
+    });
+    expect(missingResult.ok).toBe(true);
+    expect(missing.some((call) => call === `GET /zones/${ZONE_ID}/email/sending/subdomains/${SUBDOMAIN_ID}/dns`)).toBe(false);
+    expect(missing.filter((call) => call.startsWith("POST /zones/" + ZONE_ID + "/dns_records "))).toHaveLength(SENDING_RECORDS.length);
+
+    const present: string[] = [];
+    const presentResult = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: true, dnsAlreadyPresent: true, alreadyOnboarded: true }, present),
+    });
+    expect(presentResult.ok).toBe(true);
+    expect(mutatingCalls(present)).toEqual([]);
+    expect(present.some((call) => call.startsWith("DELETE "))).toBe(false);
+  });
+
+  it("refuses to enable routing over a foreign MX or a different SPF, and never deletes them", async () => {
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: false,
+        existing: [
+          { id: "mx-old", type: "MX", name: "example.com", content: "mx.example.net", priority: 10, ttl: 1 },
+          { id: "spf-old", type: "TXT", name: "example.com", content: "v=spf1 include:_spf.google.com ~all", ttl: 1 },
+        ],
+      }, calls),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/does not delete/i);
+    expect(result.text).toMatch(/mx.example.net/);
+    expect(result.text).toMatch(/replace-existing-auth/);
+    expect(mutatingCalls(calls)).toEqual([]);
+  });
+
+  it("stops before routing when the Worker does not exist", async () => {
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: false, dnsAlreadyPresent: false, workerMissing: true }, calls),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/Worker/);
+    expect(mutatingCalls(calls)).toEqual([]);
+  });
+
+  it("does not claim success when the catch-all stays on drop", async () => {
+    const calls: string[] = [];
+    const result = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({ createReturnsRecords: false, dnsAlreadyPresent: false, catchAllStaysDrop: true }, calls),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/drop/i);
+    expect(calls.some((call) => call.startsWith("PUT ") && call.includes('"type":"drop"'))).toBe(false);
+  });
+});
+
+function mutatingCalls(calls: string[]): string[] {
+  return calls.filter((call) => {
+    if (call.startsWith("POST ") && call.includes("/email/sending/subdomains/preview")) return false;
+    return call.startsWith("POST ") || call.startsWith("PUT ") || call.startsWith("PATCH ") || call.startsWith("DELETE ");
+  });
+}
+
+interface MockOptions {
+  createReturnsRecords: boolean;
+  dnsAlreadyPresent: boolean;
+  alreadyOnboarded?: boolean;
+  workerMissing?: boolean;
+  catchAllStaysDrop?: boolean;
+  existing?: DnsRecord[];
+}
+
+function mockFetch(options: MockOptions, calls: string[]) {
+  const zoneRecords = [...(options.existing ?? [])];
+  if (options.dnsAlreadyPresent || options.alreadyOnboarded) {
+    for (const record of [...ROUTING_RECORDS, ...SENDING_RECORDS]) {
+      if (!zoneRecords.some((existing) => existing.type === record.type && existing.name === record.name && existing.content === record.content)) {
+        zoneRecords.push(record);
+      }
+    }
+  }
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    const path = url.pathname.replace(/^\/client\/v4/, "");
+    calls.push(`${method} ${path}${url.search}${bodyText ? ` ${bodyText}` : ""}`);
+    const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+    if (method === "GET" && path === "/zones") {
+      return json(envelope([{ id: ZONE_ID, name: "example.com", account: { id: ACCOUNT_ID, name: "Example" } }]));
+    }
+    if (method === "GET" && path === `/accounts/${ACCOUNT_ID}/workers/scripts/agentpostoffice`) {
+      if (options.workerMissing) return json({ success: false, errors: [{ code: 10007, message: "Script not found" }], messages: [] }, 404);
+      return json(envelope({}));
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/email/routing`) {
+      return json(envelope({ enabled: Boolean(options.alreadyOnboarded), name: "example.com", status: options.alreadyOnboarded ? "ready" : "unconfigured" }));
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/email/routing/dns`) {
+      return json(envelope(ROUTING_RECORDS));
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/email/routing/rules/catch_all`) {
+      const rule = options.alreadyOnboarded ? catchAll("worker") : catchAll("drop", false);
+      return json(envelope(rule));
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/dns_records`) {
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const mid = Math.ceil(zoneRecords.length / 2);
+      const slice = zoneRecords.length > 1 && !options.dnsAlreadyPresent ? (page === 1 ? zoneRecords.slice(0, mid) : zoneRecords.slice(mid)) : zoneRecords;
+      const totalPages = zoneRecords.length > 1 && !options.dnsAlreadyPresent ? 2 : 1;
+      if (page > totalPages) return json(envelope([], { count: 0, page, per_page: 100, total_count: zoneRecords.length, total_pages: totalPages }));
+      return json(envelope(slice, { count: slice.length, page, per_page: 100, total_count: zoneRecords.length, total_pages: totalPages }));
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/email/sending/subdomains`) {
+      const result = options.alreadyOnboarded ? [{ tag: SUBDOMAIN_ID, name: "example.com", enabled: true }] : [];
+      return json(envelope(result));
+    }
+    if (method === "POST" && path === `/zones/${ZONE_ID}/email/sending/subdomains/preview`) {
+      return json(envelope({ records: SENDING_RECORDS.map((record) => record.name.includes("_domainkey") ? { ...record, content: "v=DKIM1; p=preview" } : record), errors: [] }));
+    }
+    if (method === "POST" && path === `/zones/${ZONE_ID}/email/routing/dns`) {
+      for (const record of ROUTING_RECORDS) {
+        if (!zoneRecords.some((existing) => existing.type === record.type && existing.name === record.name && existing.content === record.content)) zoneRecords.push(record);
+      }
+      return json(envelope({ enabled: true, name: "example.com" }));
+    }
+    if (method === "PUT" && path === `/zones/${ZONE_ID}/email/routing/rules/catch_all`) {
+      if (bodyText.includes('"type":"drop"')) return json({ success: false, errors: [{ code: 1, message: "drop rejected by test" }], messages: [] }, 400);
+      if (options.catchAllStaysDrop) return json(envelope(catchAll("drop")));
+      return json(envelope(catchAll("worker")));
+    }
+    if (method === "POST" && path === `/zones/${ZONE_ID}/email/sending/subdomains`) {
+      const result = options.createReturnsRecords
+        ? { ...DOCUMENTED_CREATE_RESPONSE.result, records: SENDING_RECORDS.map((record) => record.name.includes("_domainkey") ? { ...record, content: "v=DKIM1; p=returned" } : record) }
+        : DOCUMENTED_CREATE_RESPONSE.result;
+      if (options.dnsAlreadyPresent) {
+        for (const record of SENDING_RECORDS) zoneRecords.push(record);
+      }
+      return json({ ...DOCUMENTED_CREATE_RESPONSE, result });
+    }
+    if (method === "GET" && path === `/zones/${ZONE_ID}/email/sending/subdomains/${SUBDOMAIN_ID}/dns`) {
+      const records = options.dnsAlreadyPresent
+        ? SENDING_RECORDS
+        : SENDING_RECORDS.map((record) => record.name.includes("_domainkey") ? { ...record, content: "v=DKIM1; p=real" } : record);
+      return json(envelope(records));
+    }
+    if (method === "POST" && path === `/zones/${ZONE_ID}/dns_records`) {
+      const created = JSON.parse(bodyText) as DnsRecord;
+      zoneRecords.push(created);
+      return json(envelope({ id: "rec-new", ...created }));
+    }
+    if (method === "PATCH" && path.startsWith(`/zones/${ZONE_ID}/dns_records/`)) {
+      return json(envelope(JSON.parse(bodyText)));
+    }
+    return json({ success: false, errors: [{ code: 1, message: `unexpected ${method} ${path}` }], messages: [] }, 500);
+  };
+}

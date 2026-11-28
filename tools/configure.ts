@@ -68,7 +68,7 @@ try {
 await writeFile(output, `${JSON.stringify(configuration, null, 2)}\n`, { mode: 0o600 });
 process.stdout.write(`Wrote ${output}\n`);
 await run(["wrangler", "d1", "migrations", "apply", databaseName, "--remote", "--config", output]);
-process.stdout.write(`\nApplication resources are ready. Email Sending domain onboarding, DNS/MX changes, and the Email Routing catch-all remain Phase 0 live gates; review docs/PHASE-0.md before changing DNS.\n`);
+process.stdout.write(`\nApplication resources are ready. Review the email DNS plan before any write:\n  npm run dns:install -- --mail-domain ${mailDomain} --dry-run\nThen apply it with the same command without --dry-run. See docs/INSTALL.md.\n`);
 
 async function ensureD1(name: string): Promise<string> {
   const before = JSON.parse(await run(["wrangler", "d1", "list", "--json"], true)) as D1ListEntry[];

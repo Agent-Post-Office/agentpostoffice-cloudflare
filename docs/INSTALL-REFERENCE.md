@@ -24,12 +24,12 @@ Use an existing Wrangler OAuth login or a suitable scoped API token. If a custom
 
 ## Choose a Cloudflare setup path
 
-Both paths use the shared application setup in sections 2-6. Choose how Email Sending, Email Routing, and their managed DNS records are activated:
+Both paths use the shared application setup in sections 2-6. Email DNS setup defaults to Path B. Path A remains the dashboard fallback.
 
+- **Path B - email DNS installer (default):** `npm run dns:install` enables Email Routing, sets the catch-all Worker rule, onboards Email Sending, and creates missing sending DNS records. `--dry-run` prints the plan and does not write.
 - **Path A - manual dashboard:** the operator performs Email Service onboarding in the Cloudflare dashboard.
-- **Path B - agent-assisted Wrangler:** a local agent provisions and deploys through Wrangler, reports proposed changes, and stops for explicit approval before every live DNS, MX, routing, or real-send action.
 
-Do not hand-enter generated DKIM records. Cloudflare should create its managed Email Service records through the dashboard or supported API.
+Do not hand-enter generated DKIM records. The installer publishes the records Cloudflare's API returns. It does not delete DNS records.
 
 ### Path B credential
 
@@ -47,7 +47,7 @@ export CLOUDFLARE_API_TOKEN='<token>'
 npx wrangler whoami
 ```
 
-The bootstrap workflow currently needs these Cloudflare permissions:
+The bootstrap workflow (`config:generate` and deploy) needs these Cloudflare permissions:
 
 | Scope | Permission | Used for |
 | --- | --- | --- |
@@ -55,12 +55,21 @@ The bootstrap workflow currently needs these Cloudflare permissions:
 | Account | D1: Edit | Create/reuse D1 and apply migrations. |
 | Account | Workers R2 Storage: Edit | Create/reuse the private mail bucket. |
 | Account | Queues: Edit | Create/reuse the parse queue and DLQ. |
-| Account | Email Sending: Edit | Onboard the sending domain and use Email Sending. This beta permission may only appear for entitled accounts. |
 | Zone | Zone: Read | Resolve and verify the selected zone. |
-| Zone | Zone Settings: Edit | Enable Email Routing and let Cloudflare add and lock its managed MX/SPF records. Wrangler OAuth presents the equivalent specialized capability as `email_routing (write)`. |
-| Zone | Email Routing Rules: Edit | Point the catch-all rule at the deployed Worker. |
 
-General `DNS: Edit` is not required when Cloudflare's Email Routing and Email Sending onboarding endpoints create their own managed records. Add `DNS: Edit` only if the workflow will also create, update, or delete arbitrary DNS records directly. `Email Routing Addresses: Edit` is not needed when mail routes only to the Worker. `Workers Routes: Edit` is not needed for the default `workers.dev` URL; add it only if the deployment uses a custom Worker route.
+`npm run dns:install` needs a smaller set. A token that does both jobs needs the union. The API group names below are the ones the current Cloudflare API schema and the [create-subdomain reference](https://developers.cloudflare.com/api/resources/email_sending/subresources/subdomains/methods/create/) accept.
+
+| Scope | Permission | API group | Used for |
+| --- | --- | --- | --- |
+| Account | Workers Scripts: Read | Workers Scripts Read | Confirm the Worker exists before routing mail to it. Workers Scripts Edit also satisfies this check. |
+| Account | Email Sending: Edit | Email Sending Write | Create the sending subdomain. `GET …/dns` also accepts Email Sending Read. |
+| Zone | Zone: Read | Zone Read | Resolve the zone. |
+| Zone | Zone Settings: Edit | Zone Settings Write | Enable Email Routing and let Cloudflare add and lock its managed MX/SPF records. |
+| Zone | Email Routing Rules: Edit | Email Routing Rules Write | Point the catch-all rule at the deployed Worker. |
+| Zone | DNS: Read | DNS Read | List records so re-runs skip exact matches. |
+| Zone | DNS: Edit | DNS Write | Create sending DNS records that the subdomain call did not already write. |
+
+`DNS: Edit` is required for Path B because the documented create-subdomain call does not return DNS records, and missing bounce, SPF, DKIM, and DMARC records are then created with the DNS records API. The installer never deletes records. `Email Routing Addresses: Edit` is not needed when mail routes only to the Worker. `Workers Routes: Edit` is not needed for the default `workers.dev` URL; add it only if the deployment uses a custom Worker route.
 
 Cloudflare Email Sending is beta, and its custom-token permission has not been independently proven by this repository's Phase 0 run. If a narrowly scoped token fails, record the exact operation and required permission before changing the token. Never replace this with a global API key.
 
@@ -88,7 +97,7 @@ Review the generated binding names and domain before continuing.
 
 ## 4. Prepare outbound sending
 
-Do not activate Email Sending yet. Confirm that the account has Workers Paid, then continue through Path A or Path B after the Worker and intended mailboxes exist. Display every DNS record Cloudflare proposes before applying it. Workers Paid arbitrary-recipient sending and real SPF, DKIM, and DMARC passage are mandatory proof gates, not assumptions.
+Do not activate Email Sending yet. Confirm that the account has Workers Paid, then continue through Path B after the Worker and intended mailboxes exist. `npm run dns:install -- --dry-run` displays the records before any write. Workers Paid arbitrary-recipient sending and real SPF, DKIM, and DMARC passage are mandatory proof gates, not assumptions.
 
 The Worker binding is named `EMAIL`. It is unrestricted by destination because agents send transactional mail to arbitrary recipients; application code restricts `From` to active D1 inboxes on `MAIL_DOMAIN`.
 
@@ -207,46 +216,32 @@ One enabled catch-all routes all active APO inboxes, including inboxes created l
 
 The Cloudflare catch-all is transport into Agent Post Office, not an application-level accept-all policy. The Worker rejects recipients that do not match an active D1 mailbox.
 
-### Path B - agent-assisted Wrangler
+### Path B - email DNS installer
 
-Give the agent the repository path, the exact `MAIL_DOMAIN`, intended mailbox local parts, and this contract:
+This is the default. Give an agent the repository path, the exact `MAIL_DOMAIN`, intended mailbox local parts, and this contract:
 
-> Use `docs/INSTALL.md` and the repo-local `agentpostoffice-setup` skill. Run the local gates, reuse matching resources, show all proposed Email Sending and Email Routing DNS changes, identify records that will be removed or replaced, and stop for my explicit approval before enabling Sending, changing DNS/MX, enabling routing, changing the catch-all, or sending real mail. Never print or persist credentials or message content.
+> Use `docs/INSTALL.md` and the repo-local `agentpostoffice-setup` skill. Run the local gates, reuse matching resources, run `npm run dns:install -- --mail-domain example.com --dry-run`, show that plan, and stop for my explicit approval before the apply command or any real mail. Never print or persist credentials or message content. Do not delete DNS records.
 
-The agent can inspect routing without changing it:
+After the Worker is deployed and at least one inbox exists:
 
 ```bash
 export MAIL_DOMAIN='example.com'
-npx wrangler email routing settings "$MAIL_DOMAIN"
-npx wrangler email routing dns get "$MAIL_DOMAIN"
-npx wrangler email routing rules get "$MAIL_DOMAIN" catch-all
+npm run dns:install -- --mail-domain "$MAIL_DOMAIN" --dry-run
+npm run dns:install -- --mail-domain "$MAIL_DOMAIN"
 ```
 
-After the operator explicitly approves the displayed provider/MX cutover, the agent may run:
+The apply command prints the plan before it writes. It then:
 
-```bash
-npx wrangler email routing enable "$MAIL_DOMAIN"
-```
+1. Enables Email Routing with `POST /zones/{zone_id}/email/routing/dns` when the zone is not already enabled. That Cloudflare call adds and locks MX and SPF. The installer itself does not delete existing MX records. If a non-Cloudflare apex MX is still present, the command stops before enable and tells you to remove that MX yourself.
+2. Puts an enabled catch-all whose only action is `worker` and whose value is the Worker name (`agentpostoffice` unless `--worker-name` is set). Wrangler 4.110.0 still rejects `worker` actions in its own CLI validation. This installer calls the Email Routing API directly and never substitutes `drop` or a forward. If the verified rule is not that Worker, the command fails.
+3. Creates the sending subdomain with `POST /zones/{zone_id}/email/sending/subdomains` when it is missing or disabled. The [documented response](https://developers.cloudflare.com/api/resources/email_sending/subresources/subdomains/methods/create/) is a subdomain object (`enabled`, `name`, `tag`, `dkim_selector`, `return_path_domain`, and related fields) and does not include DNS records. The read-only preview, `POST /zones/{zone_id}/email/sending/subdomains/preview`, is what `--dry-run` uses to show the records that would be created.
+4. If the create response includes `result.records` or `result.dns_records`, those are the candidate records. Otherwise the installer calls `GET /zones/{zone_id}/email/sending/subdomains/{id}/dns`, which returns the expected records. Either way, each candidate is compared with the zone. Exact matches are skipped. Missing bounce MX, SPF, DKIM, and DMARC records are created with `POST /zones/{zone_id}/dns_records`. DMARC is created only when that name has no TXT record. A different existing SPF or DMARC record is kept unless `--replace-existing-auth` is set, in which case the installer updates that record in place. A different TXT record already published at the DKIM name is left in place and reported. Nothing is deleted.
 
-Wrangler 4.110.0 rejects `worker` actions for catch-all rules in its local argument validation even though Cloudflare's Email Routing API accepts the same action. Configure the catch-all-to-Worker action through the Cloudflare dashboard or the supported API after showing the exact rule and receiving approval. Do not substitute a `drop` or forwarding rule. The required API rule shape is an enabled catch-all matcher with a single `worker` action whose value is `agentpostoffice`.
+Pass `--replace-existing-auth` only when Email Routing should add its SPF over a different existing SPF, or when the sending SPF or DMARC content should replace the current TXT record. Re-run the same command after a partial failure; completed steps are skipped.
 
-Then verify:
+Cloudflare also documents `POST /zones/{zone_id}/email/sending/subdomains/{id}/dns` ("Fix sending subdomain DNS records"), which creates missing records and re-applies the Email Routing lock, and returns 409 when foreign MX or multiple SPF, DMARC, or DKIM records need manual cleanup. Path B does not call that fix endpoint. Keeping an existing SPF or DMARC record would make fix fail, and the DNS records API is what publishes records the create call only returned. A live zone still has to show whether records created through the DNS API are accepted while unlocked, or whether that fix call is required after a clean zone with no conflicting SPF or DMARC. Do not treat local tests as that proof.
 
-```bash
-npx wrangler email routing settings "$MAIL_DOMAIN"
-npx wrangler email routing rules get "$MAIL_DOMAIN" catch-all
-dig +short MX "$MAIL_DOMAIN"
-```
-
-For Email Sending, Wrangler 4.110.0 can enable the domain and retrieve its DNS records:
-
-```bash
-npx wrangler email sending enable "$MAIL_DOMAIN"
-npx wrangler email sending dns get "$MAIL_DOMAIN"
-npx wrangler email sending settings "$MAIL_DOMAIN"
-```
-
-However, the current CLI cannot retrieve the exact generated Sending DKIM record before `email sending enable` creates the sending resource. Before running that mutating command, the agent must use Cloudflare's dashboard review screen, supported browser tooling, or another current non-mutating preview mechanism to show the exact proposed records and obtain approval. If no exact preview is available, stop and use Path A for Email Sending.
+The final step checks that the catch-all is the enabled Worker rule and that the sending records are present, then prints the two-way CLI commands from [INSTALL.md](./INSTALL.md#manual-steps-that-remain). It does not send mail. A catch-all that remains `drop` fails the command.
 
 ### Verify either path
 
