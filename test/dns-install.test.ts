@@ -17,6 +17,7 @@ import {
 
 const ZONE_ID = "00000000000000000000000000000001";
 const ACCOUNT_ID = "00000000000000000000000000000002";
+const CATCH_ALL_ID = "00000000000000000000000000000003";
 const SUBDOMAIN_ID = "aabbccdd11223344aabbccdd11223344";
 const TOKEN = "cf-test-token";
 
@@ -62,11 +63,24 @@ function envelope(result: unknown, resultInfo?: Record<string, number>) {
   };
 }
 
-function catchAll(type: string, enabled = true): CatchAllRule {
+function catchAll(type: string, enabled = true, worker = "agentpostoffice"): CatchAllRule & { id: string; name: string } {
+  const value = type === "worker" ? [worker] : type === "forward" ? ["alias@example.com"] : undefined;
   return {
+    id: CATCH_ALL_ID,
+    name: "",
     enabled,
     matchers: [{ type: "all" }],
-    actions: [{ type, value: type === "worker" ? ["agentpostoffice"] : ["drop"] }],
+    actions: [{ type, ...(value ? { value } : {}) }],
+  };
+}
+
+function literalRule(localPart: string, name = ""): Record<string, unknown> {
+  return {
+    id: `rule-${localPart}`,
+    name,
+    enabled: true,
+    matchers: [{ type: "literal", field: "to", value: `${localPart}@example.com` }],
+    actions: [{ type: "worker", value: ["agentpostoffice"] }],
   };
 }
 
@@ -600,6 +614,144 @@ describe("dns installer", () => {
     const verifyGet = readBack.findIndex((call, index) => index > verifyPut && call.startsWith("GET ") && call.includes("/rules/catch_all"));
     expect(verifyGet).toBeGreaterThan(verifyPut);
   });
+
+  it("treats a rules-list catch-all as the catch-all, not as a custom rule", async () => {
+    const halfFinished: string[] = [];
+    const half = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: true,
+        routingEnabled: true,
+        routingRules: [catchAll("drop", false)],
+      }, halfFinished),
+    });
+    expect(half.ok).toBe(true);
+    expect(half.text).not.toMatch(/unnamed rule/);
+    expect(half.text).not.toMatch(/custom routing rule/);
+    const halfPut = halfFinished.findIndex((call) => call.startsWith("PUT ") && call.includes("/rules/catch_all"));
+    const halfGet = halfFinished.findIndex((call, index) => index > halfPut && call.startsWith("GET ") && call.includes("/rules/catch_all"));
+    expect(halfPut).toBeGreaterThanOrEqual(0);
+    expect(halfGet).toBeGreaterThan(halfPut);
+    expect(halfFinished.some((call) => call.startsWith("POST /zones/") && call.includes("/email/routing/dns"))).toBe(false);
+
+    const held: string[] = [];
+    const custom = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: false,
+        routingEnabled: true,
+        routingRules: [literalRule("itworks", "itworks"), literalRule("contact"), catchAll("drop", false)],
+      }, held),
+    });
+    expect(custom.ok).toBe(false);
+    expect(custom.text).toMatch(/itworks@example.com|itworks/);
+    expect(custom.text).toContain("contact@example.com");
+    expect(custom.text).not.toMatch(/unnamed rule/);
+    expect(custom.text).toMatch(/--set-catch-all/);
+    expect(custom.text).toMatch(/exits 1/);
+    expect(held.some((call) => call.startsWith("PUT ") && call.includes("/rules/catch_all"))).toBe(false);
+    expect(mutatingCalls(held)).toEqual([]);
+
+    const dry: string[] = [];
+    const preview = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: true,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: false,
+        routingEnabled: true,
+        routingRules: [literalRule("itworks", "itworks"), literalRule("contact"), catchAll("drop", false)],
+      }, dry),
+    });
+    expect(preview.ok).toBe(true);
+    expect(preview.text).toMatch(/--set-catch-all/);
+    expect(mutatingCalls(dry)).toEqual([]);
+
+    const allowed: string[] = [];
+    await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      setCatchAll: true,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: true,
+        routingEnabled: true,
+        routingRules: [literalRule("itworks", "itworks"), literalRule("contact"), catchAll("drop", false)],
+      }, allowed),
+    });
+    const putAt = allowed.findIndex((call) => call.startsWith("PUT ") && call.includes("/rules/catch_all"));
+    const readBackAt = allowed.findIndex((call, index) => index > putAt && call.startsWith("GET ") && call.includes("/rules/catch_all"));
+    expect(putAt).toBeGreaterThanOrEqual(0);
+    expect(readBackAt).toBeGreaterThan(putAt);
+
+    const forwarded: string[] = [];
+    const forward = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: false,
+        routingEnabled: true,
+        catchAllInitial: "forward",
+        routingRules: [catchAll("forward")],
+      }, forwarded),
+    });
+    expect(forward.ok).toBe(false);
+    expect(forwarded.some((call) => call.startsWith("PUT "))).toBe(false);
+    expect(mutatingCalls(forwarded)).toEqual([]);
+
+    const other: string[] = [];
+    const otherWorker = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: false,
+        dnsAlreadyPresent: false,
+        routingEnabled: true,
+        catchAllInitial: "other-worker",
+        routingRules: [catchAll("worker", true, "other-worker")],
+      }, other),
+    });
+    expect(otherWorker.ok).toBe(false);
+    expect(other.some((call) => call.startsWith("PUT "))).toBe(false);
+    expect(mutatingCalls(other)).toEqual([]);
+
+    const freshCalls: string[] = [];
+    const freshInstall = await installEmailDns({
+      mailDomain: "example.com",
+      workerName: "agentpostoffice",
+      dryRun: false,
+      credential: TOKEN,
+      fetchImpl: mockFetch({
+        createReturnsRecords: true,
+        dnsAlreadyPresent: false,
+        routingRules: [catchAll("drop", false)],
+      }, freshCalls),
+    });
+    expect(freshInstall.ok).toBe(true);
+    const freshPut = freshCalls.findIndex((call) => call.startsWith("PUT ") && call.includes("/rules/catch_all"));
+    const freshGet = freshCalls.findIndex((call, index) => index > freshPut && call.startsWith("GET ") && call.includes("/rules/catch_all"));
+    const freshEnable = freshCalls.findIndex((call) => call.startsWith("POST /zones/") && call.includes("/email/routing/dns"));
+    expect(freshPut).toBeGreaterThanOrEqual(0);
+    expect(freshGet).toBeGreaterThan(freshPut);
+    expect(freshEnable).toBeGreaterThan(freshGet);
+  });
 });
 
 function mutatingCalls(calls: string[]): string[] {
@@ -624,7 +776,22 @@ interface MockOptions {
   chunkedDkim?: boolean;
   routingEnabled?: boolean;
   explicitRules?: { name: string }[];
+  routingRules?: Record<string, unknown>[];
+  catchAllInitial?: "drop-disabled" | "forward" | "other-worker";
   readBackStaysDrop?: boolean;
+}
+
+function initialCatchAll(options: MockOptions): CatchAllRule & { id: string; name: string } {
+  if (options.catchAllInitial === "forward") return catchAll("forward");
+  if (options.catchAllInitial === "other-worker") return catchAll("worker", true, "other-worker");
+  if (options.alreadyOnboarded) return catchAll("worker");
+  return catchAll("drop", false);
+}
+
+function listedRoutingRules(options: MockOptions): Record<string, unknown>[] {
+  if (options.routingRules) return options.routingRules;
+  const custom = (options.explicitRules ?? []).map((rule) => literalRule(rule.name.split("@")[0] || "research", rule.name));
+  return [...custom, initialCatchAll(options)];
 }
 
 function mockFetch(options: MockOptions, calls: string[]) {
@@ -670,12 +837,11 @@ function mockFetch(options: MockOptions, calls: string[]) {
       catchAllReads += 1;
       if ((options.readBackStaysDrop || options.catchAllStaysDrop) && catchAllReads > 1) return json(envelope(catchAll("drop")));
       if (catchAllReads > 1) return json(envelope(catchAll("worker")));
-      const rule = options.alreadyOnboarded ? catchAll("worker") : catchAll("drop", false);
-      return json(envelope(rule));
+      return json(envelope(initialCatchAll(options)));
     }
     if (method === "GET" && path === `/zones/${ZONE_ID}/email/routing/rules`) {
       const page = Number(url.searchParams.get("page") ?? "1");
-      const rules = options.explicitRules ?? [];
+      const rules = listedRoutingRules(options);
       const slice = page === 1 ? rules : [];
       return json(envelope(slice, { count: slice.length, page, per_page: 100, total_count: rules.length, total_pages: 1 }));
     }

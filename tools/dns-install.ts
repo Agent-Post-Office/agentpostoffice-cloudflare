@@ -29,6 +29,7 @@ export interface DnsRecord {
 }
 
 export interface CatchAllRule {
+  id?: string;
   enabled: boolean;
   matchers: { type: string }[];
   actions: { type: string; value?: string[] | string }[];
@@ -182,8 +183,10 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
   const routingRecords = compactRecords(routingRecordsOf(await api.get(`/zones/${zone.id}/email/routing/dns`)));
   const catchAllResponse = await api.get(`/zones/${zone.id}/email/routing/rules/catch_all`);
   const currentCatchAll = catchAllResponse.status === 404 ? null : parseCatchAll(catchAllResponse.body?.result);
-  const explicitRules = await listRoutingRules(api, zone.id);
-  const intakeChange = routingEnabled && explicitRules.length > 0 && workerTarget(currentCatchAll) !== workerName;
+  const explicitRules = await listRoutingRules(api, zone.id, currentCatchAll?.id);
+  const intakeChange = routingEnabled
+    && workerTarget(currentCatchAll) !== workerName
+    && (explicitRules.length > 0 || (currentCatchAll !== null && !isDropCatchAll(currentCatchAll)));
   const zoneDns = await listDns(api, zone.id);
   const subdomains = await listSubdomains(api, zone.id);
   const preview = await api.post(`/zones/${zone.id}/email/sending/subdomains/preview`, { name: mailDomain });
@@ -210,10 +213,7 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
       blockers.push("Refusing to enable Email Routing because the existing SPF record differs from Cloudflare's routing SPF. Re-run with --replace-existing-auth to update that record in place before Email Routing is enabled. This installer does not delete the existing record.");
     }
   }
-  const intakeLine = intakeChange
-    ? `Intake change: Email Routing is already enabled and ${explicitRules.length} explicit routing rule(s) exist (${explicitRules.map((rule) => rule.name).join(", ")}). The catch-all is ${catchAllState(currentCatchAll)}. Pointing it at Worker ${workerName} would accept mail for every address at ${mailDomain}, not only those rules. ${setCatchAll ? "--set-catch-all is set, so this command will make that change." : "Pass --set-catch-all to make that change. This command will not change the catch-all without that flag."}`
-    : "";
-  if (intakeChange && !setCatchAll) blockers.push(intakeLine);
+  const intakeLine = intakeChange ? intakeChangeLine(explicitRules, currentCatchAll, workerName, mailDomain, setCatchAll) : "";
 
   const existingSubdomain = subdomains.find((item) => item.name.toLowerCase() === mailDomain);
   const lines = [
@@ -256,6 +256,13 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
   }
 
   let catchAllNow = currentCatchAll;
+  if (workerTarget(catchAllNow) !== workerName && intakeChange && !setCatchAll) {
+    return {
+      ok: false,
+      text: `${plan}\n\nThe catch-all was not changed. Pass --set-catch-all or this command exits 1. Email Routing was left unchanged.`,
+      credentialSource: credential.credentialSource,
+    };
+  }
   if (workerTarget(catchAllNow) !== workerName) {
     try {
       await api.put(`/zones/${zone.id}/email/routing/rules/catch_all`, {
@@ -482,9 +489,26 @@ function joinTxtCharacterStrings(input: string): string {
   return joined;
 }
 
+function isDropCatchAll(rule: CatchAllRule): boolean {
+  return rule.actions.length === 1 && rule.actions[0]?.type === "drop";
+}
+
+function intakeChangeLine(rules: { name: string }[], catchAll: CatchAllRule | null, workerName: string, mailDomain: string, setCatchAll: boolean): string {
+  const flag = setCatchAll
+    ? "--set-catch-all is set, so this command will make that change."
+    : "Pass --set-catch-all to make that change. Without --set-catch-all this command exits 1 and does not change the catch-all.";
+  if (rules.length > 0) {
+    return `Intake change: Email Routing is already enabled and ${rules.length} custom routing rule(s) exist (${rules.map((rule) => rule.name).join(", ")}). The catch-all is ${catchAllState(catchAll)}. Pointing it at Worker ${workerName} would accept mail for every address at ${mailDomain}, not only those rules. ${flag}`;
+  }
+  return `Intake change: Email Routing is already enabled. The catch-all is ${catchAllState(catchAll)}, not Worker ${workerName}. Replacing it would change where mail for every address at ${mailDomain} is delivered. ${flag}`;
+}
+
 function catchAllState(rule: CatchAllRule | null): string {
   if (!rule) return "missing";
-  if (rule.actions.some((action) => action.type === "drop")) return rule.enabled ? "drop" : "a disabled drop rule";
+  const action = rule.actions.length === 1 ? rule.actions[0]?.type : undefined;
+  if (action === "drop") return rule.enabled ? "drop" : "a disabled drop rule";
+  if (action === "forward") return rule.enabled ? "forward" : "a disabled forward rule";
+  if (action === "worker") return rule.enabled ? "a different Worker" : "a disabled Worker rule";
   if (!rule.enabled) return "disabled";
   return "not the Worker";
 }
@@ -571,7 +595,14 @@ function parseCatchAll(value: unknown): CatchAllRule | null {
     const value = typeof raw === "string" || (Array.isArray(raw) && raw.every((entry) => typeof entry === "string")) ? raw as string[] | string : undefined;
     return [{ type: action.type, value }];
   });
-  return { enabled: rule.enabled === true, matchers: [{ type: "all" }], actions };
+  const matchers = Array.isArray(rule.matchers)
+    ? rule.matchers.flatMap((item) => {
+      if (!item || typeof item !== "object" || typeof (item as { type?: unknown }).type !== "string") return [];
+      return [{ type: (item as { type: string }).type }];
+    })
+    : [{ type: "all" }];
+  const id = typeof rule.id === "string" ? rule.id : typeof rule.tag === "string" ? rule.tag : undefined;
+  return { id, enabled: rule.enabled === true, matchers: matchers.length > 0 ? matchers : [{ type: "all" }], actions };
 }
 
 function routingRecordsOf(response: CfResponse): unknown {
@@ -648,13 +679,32 @@ async function listPages(api: CfClient, path: string): Promise<unknown[]> {
   return rows;
 }
 
-async function listRoutingRules(api: CfClient, zoneId: string): Promise<{ name: string }[]> {
+async function listRoutingRules(api: CfClient, zoneId: string, catchAllId: string | undefined): Promise<{ name: string }[]> {
   const rows = await listPages(api, `/zones/${zoneId}/email/routing/rules`);
   return rows.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
-    const name = (item as { name?: unknown }).name;
-    return [{ name: typeof name === "string" && name.length > 0 ? name : "unnamed rule" }];
+    const row = item as Record<string, unknown>;
+    const id = typeof row.id === "string" ? row.id : typeof row.tag === "string" ? row.tag : undefined;
+    if (catchAllId && id === catchAllId) return [];
+    if (matchersAreCatchAll(row.matchers)) return [];
+    return [{ name: routingRuleDisplayName(row) }];
   });
+}
+
+function matchersAreCatchAll(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((item) => Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "all");
+}
+
+function routingRuleDisplayName(row: Record<string, unknown>): string {
+  if (typeof row.name === "string" && row.name.trim().length > 0) return row.name.trim();
+  const matchers = Array.isArray(row.matchers) ? row.matchers : [];
+  for (const item of matchers) {
+    if (!item || typeof item !== "object") continue;
+    const matcher = item as { type?: unknown; field?: unknown; value?: unknown };
+    if (matcher.type === "literal" && matcher.field === "to" && typeof matcher.value === "string" && matcher.value.length > 0) return matcher.value;
+  }
+  return "unnamed rule";
 }
 
 async function listSubdomains(api: CfClient, zoneId: string): Promise<SubdomainRow[]> {
