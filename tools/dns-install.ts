@@ -29,6 +29,7 @@ export interface DnsRecord {
 }
 
 export interface CatchAllRule {
+  id?: string;
   enabled: boolean;
   matchers: { type: string }[];
   actions: { type: string; value?: string[] | string }[];
@@ -50,8 +51,11 @@ export interface CredentialSource {
 export interface InstallEmailDnsOptions {
   mailDomain: string;
   workerName?: string;
+  wranglerConfigText?: string;
+  wranglerConfigPath?: string;
   dryRun?: boolean;
   replaceExistingAuth?: boolean;
+  setCatchAll?: boolean;
   credential?: string;
   credentialSource?: CredentialSource;
   fetchImpl?: typeof fetch;
@@ -84,6 +88,21 @@ export function oauthTokenFromToml(text: string): string | null {
   const match = text.match(/^\s*oauth_token\s*=\s*"([^"\\\n]+)"\s*$/m) ?? text.match(/^\s*oauth_token\s*=\s*'([^'\\\n]+)'\s*$/m);
   const token = match?.[1]?.trim();
   return token ? token : null;
+}
+
+export function normalizeTxtContent(content: string): string {
+  const trimmed = content.trim();
+  if (!trimmed.includes('"')) return trimmed;
+  return joinTxtCharacterStrings(trimmed);
+}
+
+export function workerNameFromWranglerConfig(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const parsed = JSON.parse(trimmed) as { name?: unknown };
+  if (typeof parsed.name !== "string") return null;
+  const name = parsed.name.trim();
+  return name.length > 0 ? name : null;
 }
 
 export function recordsFromSubdomainCreate(body: unknown): DnsRecord[] | null {
@@ -147,10 +166,10 @@ export function twoWayDeliveryCheck(input: {
 
 export async function installEmailDns(options: InstallEmailDnsOptions): Promise<InstallResult> {
   const mailDomain = assertDomain(options.mailDomain);
-  const workerName = options.workerName ?? "agentpostoffice";
-  assertWorkerName(workerName);
+  const workerName = await resolveWorkerName(options);
   const dryRun = options.dryRun === true;
   const replaceExistingAuth = options.replaceExistingAuth === true;
+  const setCatchAll = options.setCatchAll === true;
   const credential = options.credential
     ? { token: options.credential, credentialSource: "api-token" as const }
     : await resolveCloudflareCredential(options.credentialSource ?? await defaultCredentialSource());
@@ -164,6 +183,10 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
   const routingRecords = compactRecords(routingRecordsOf(await api.get(`/zones/${zone.id}/email/routing/dns`)));
   const catchAllResponse = await api.get(`/zones/${zone.id}/email/routing/rules/catch_all`);
   const currentCatchAll = catchAllResponse.status === 404 ? null : parseCatchAll(catchAllResponse.body?.result);
+  const explicitRules = await listRoutingRules(api, zone.id, currentCatchAll?.id);
+  const intakeChange = routingEnabled
+    && workerTarget(currentCatchAll) !== workerName
+    && (explicitRules.length > 0 || (currentCatchAll !== null && !isDropCatchAll(currentCatchAll)));
   const zoneDns = await listDns(api, zone.id);
   const subdomains = await listSubdomains(api, zone.id);
   const preview = await api.post(`/zones/${zone.id}/email/sending/subdomains/preview`, { name: mailDomain });
@@ -190,6 +213,7 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
       blockers.push("Refusing to enable Email Routing because the existing SPF record differs from Cloudflare's routing SPF. Re-run with --replace-existing-auth to update that record in place before Email Routing is enabled. This installer does not delete the existing record.");
     }
   }
+  const intakeLine = intakeChange ? intakeChangeLine(explicitRules, currentCatchAll, workerName, mailDomain, setCatchAll) : "";
 
   const existingSubdomain = subdomains.find((item) => item.name.toLowerCase() === mailDomain);
   const lines = [
@@ -207,7 +231,9 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
     "Documented create-subdomain responses omit DNS records. Missing records are created through the DNS records API. Records already present and correct are skipped.",
     "",
   ];
+  if (intakeLine) lines.push(intakeLine);
   if (workerTarget(currentCatchAll) === workerName) lines.push(`Skip catch-all: it already targets Worker ${workerName}.`);
+  else if (intakeChange && !setCatchAll) lines.push(`Skip catch-all: --set-catch-all was not set. A drop rule is never written.`);
   else lines.push(`Set the catch-all to Worker ${workerName} before Email Routing is enabled${currentCatchAll?.actions.some((action) => action.type === "drop") ? " (replacing drop)" : ""}. A drop rule is never written.`);
   if (!routingEnabled) lines.push(`Then enable Email Routing on ${mailDomain}. Cloudflare adds and locks the MX and SPF records from GET /zones/{zone_id}/email/routing/dns.`);
   else lines.push("Skip Email Routing enable: it is already enabled.");
@@ -230,15 +256,23 @@ export async function installEmailDns(options: InstallEmailDnsOptions): Promise<
   }
 
   let catchAllNow = currentCatchAll;
+  if (workerTarget(catchAllNow) !== workerName && intakeChange && !setCatchAll) {
+    return {
+      ok: false,
+      text: `${plan}\n\nThe catch-all was not changed. Pass --set-catch-all or this command exits 1. Email Routing was left unchanged.`,
+      credentialSource: credential.credentialSource,
+    };
+  }
   if (workerTarget(catchAllNow) !== workerName) {
     try {
-      const updated = await api.put(`/zones/${zone.id}/email/routing/rules/catch_all`, {
+      await api.put(`/zones/${zone.id}/email/routing/rules/catch_all`, {
         enabled: true,
         name: "Agent Post Office catch-all",
         matchers: [{ type: "all" }],
         actions: [{ type: "worker", value: [workerName] }],
       });
-      catchAllNow = parseCatchAll(updated.body?.result);
+      const verified = await api.get(`/zones/${zone.id}/email/routing/rules/catch_all`);
+      catchAllNow = verified.status === 404 ? null : parseCatchAll(verified.body?.result);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const note = routingEnabled
@@ -403,14 +437,80 @@ export function recordFqdn(name: string, zoneName: string): string {
 
 function comparableContent(record: DnsRecord): string {
   const type = record.type.toUpperCase();
-  let content = record.content.trim();
   if (type === "TXT") {
-    if (content.startsWith('"') && content.endsWith('"') && content.length >= 2) content = content.slice(1, -1);
-    content = content.replace(/\s+/g, " ").trim();
+    const content = normalizeTxtContent(record.content);
     if (isSpfContent(content) || isDmarcContent(content)) return content.toLowerCase();
     return content;
   }
-  return content.replace(/\.$/, "").toLowerCase();
+  return record.content.trim().replace(/\.$/, "").toLowerCase();
+}
+
+function joinTxtCharacterStrings(input: string): string {
+  let index = 0;
+  let joined = "";
+  while (index < input.length) {
+    while (index < input.length && /\s/.test(input[index] ?? "")) index += 1;
+    if (index >= input.length) break;
+    if (input[index] === '"') {
+      index += 1;
+      while (index < input.length) {
+        const char = input[index] ?? "";
+        if (char === "\\") {
+          const next = input[index + 1];
+          if (next === undefined) {
+            joined += "\\";
+            index += 1;
+            break;
+          }
+          const decimal = input.slice(index + 1, index + 4);
+          if (/^[0-9]{3}$/.test(decimal)) {
+            joined += String.fromCharCode(Number(decimal));
+            index += 4;
+            continue;
+          }
+          joined += next;
+          index += 2;
+          continue;
+        }
+        if (char === '"') {
+          index += 1;
+          break;
+        }
+        joined += char;
+        index += 1;
+      }
+      continue;
+    }
+    while (index < input.length && !/\s/.test(input[index] ?? "")) {
+      joined += input[index];
+      index += 1;
+    }
+  }
+  return joined;
+}
+
+function isDropCatchAll(rule: CatchAllRule): boolean {
+  return rule.actions.length === 1 && rule.actions[0]?.type === "drop";
+}
+
+function intakeChangeLine(rules: { name: string }[], catchAll: CatchAllRule | null, workerName: string, mailDomain: string, setCatchAll: boolean): string {
+  const flag = setCatchAll
+    ? "--set-catch-all is set, so this command will make that change."
+    : "Pass --set-catch-all to make that change. Without --set-catch-all this command exits 1 and does not change the catch-all.";
+  if (rules.length > 0) {
+    return `Intake change: Email Routing is already enabled and ${rules.length} custom routing rule(s) exist (${rules.map((rule) => rule.name).join(", ")}). The catch-all is ${catchAllState(catchAll)}. Pointing it at Worker ${workerName} would accept mail for every address at ${mailDomain}, not only those rules. ${flag}`;
+  }
+  return `Intake change: Email Routing is already enabled. The catch-all is ${catchAllState(catchAll)}, not Worker ${workerName}. Replacing it would change where mail for every address at ${mailDomain} is delivered. ${flag}`;
+}
+
+function catchAllState(rule: CatchAllRule | null): string {
+  if (!rule) return "missing";
+  const action = rule.actions.length === 1 ? rule.actions[0]?.type : undefined;
+  if (action === "drop") return rule.enabled ? "drop" : "a disabled drop rule";
+  if (action === "forward") return rule.enabled ? "forward" : "a disabled forward rule";
+  if (action === "worker") return rule.enabled ? "a different Worker" : "a disabled Worker rule";
+  if (!rule.enabled) return "disabled";
+  return "not the Worker";
 }
 
 function shownContent(record: DnsRecord): string {
@@ -495,7 +595,14 @@ function parseCatchAll(value: unknown): CatchAllRule | null {
     const value = typeof raw === "string" || (Array.isArray(raw) && raw.every((entry) => typeof entry === "string")) ? raw as string[] | string : undefined;
     return [{ type: action.type, value }];
   });
-  return { enabled: rule.enabled === true, matchers: [{ type: "all" }], actions };
+  const matchers = Array.isArray(rule.matchers)
+    ? rule.matchers.flatMap((item) => {
+      if (!item || typeof item !== "object" || typeof (item as { type?: unknown }).type !== "string") return [];
+      return [{ type: (item as { type: string }).type }];
+    })
+    : [{ type: "all" }];
+  const id = typeof rule.id === "string" ? rule.id : typeof rule.tag === "string" ? rule.tag : undefined;
+  return { id, enabled: rule.enabled === true, matchers: matchers.length > 0 ? matchers : [{ type: "all" }], actions };
 }
 
 function routingRecordsOf(response: CfResponse): unknown {
@@ -572,6 +679,34 @@ async function listPages(api: CfClient, path: string): Promise<unknown[]> {
   return rows;
 }
 
+async function listRoutingRules(api: CfClient, zoneId: string, catchAllId: string | undefined): Promise<{ name: string }[]> {
+  const rows = await listPages(api, `/zones/${zoneId}/email/routing/rules`);
+  return rows.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Record<string, unknown>;
+    const id = typeof row.id === "string" ? row.id : typeof row.tag === "string" ? row.tag : undefined;
+    if (catchAllId && id === catchAllId) return [];
+    if (matchersAreCatchAll(row.matchers)) return [];
+    return [{ name: routingRuleDisplayName(row) }];
+  });
+}
+
+function matchersAreCatchAll(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((item) => Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "all");
+}
+
+function routingRuleDisplayName(row: Record<string, unknown>): string {
+  if (typeof row.name === "string" && row.name.trim().length > 0) return row.name.trim();
+  const matchers = Array.isArray(row.matchers) ? row.matchers : [];
+  for (const item of matchers) {
+    if (!item || typeof item !== "object") continue;
+    const matcher = item as { type?: unknown; field?: unknown; value?: unknown };
+    if (matcher.type === "literal" && matcher.field === "to" && typeof matcher.value === "string" && matcher.value.length > 0) return matcher.value;
+  }
+  return "unnamed rule";
+}
+
 async function listSubdomains(api: CfClient, zoneId: string): Promise<SubdomainRow[]> {
   const rows = await listPages(api, `/zones/${zoneId}/email/sending/subdomains`);
   return rows.flatMap((item) => {
@@ -606,6 +741,42 @@ async function defaultCredentialSource(): Promise<CredentialSource> {
     legacyDirExists = false;
   }
   return { home, env: process.env, legacyDirExists };
+}
+
+const defaultWranglerConfigPath = "packages/worker/wrangler.jsonc";
+
+function missingWorkerMessage(): string {
+  return 'Missing Worker name. config:generate writes "name" in packages/worker/wrangler.jsonc from --worker-name, or agentpostoffice when that flag is omitted. It does not derive a name from the mail domain. Pass it explicitly: npm run dns:install -- --mail-domain example.com --worker-name <name>';
+}
+
+async function resolveWorkerName(options: InstallEmailDnsOptions): Promise<string> {
+  if (typeof options.workerName === "string" && options.workerName.length > 0) {
+    assertWorkerName(options.workerName);
+    return options.workerName;
+  }
+  const text = options.wranglerConfigText !== undefined
+    ? options.wranglerConfigText
+    : await readWranglerConfig(options.wranglerConfigPath ?? defaultWranglerConfigPath);
+  if (text == null) throw new InstallError(missingWorkerMessage());
+  let name: string | null;
+  try {
+    name = workerNameFromWranglerConfig(text);
+  } catch {
+    throw new InstallError(`${missingWorkerMessage()} The wrangler config was not valid JSON.`);
+  }
+  if (!name) throw new InstallError(missingWorkerMessage());
+  assertWorkerName(name);
+  return name;
+}
+
+async function readWranglerConfig(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 function assertDomain(value: string): string {
@@ -679,7 +850,7 @@ function createClient(fetchImpl: typeof fetch, token: string): CfClient {
 async function main(): Promise<void> {
   const flags = parseFlags(process.argv.slice(2));
   if (flags.has("help")) {
-    process.stdout.write("Usage: npm run dns:install -- --mail-domain example.com [--dry-run] [--replace-existing-auth] [--worker-name agentpostoffice]\n");
+    process.stdout.write("Usage: npm run dns:install -- --mail-domain example.com [--dry-run] [--replace-existing-auth] [--set-catch-all] [--worker-name <name>]\n");
     return;
   }
   const mailDomain = flags.get("mail-domain");
@@ -690,6 +861,7 @@ async function main(): Promise<void> {
     workerName: typeof workerName === "string" ? workerName : undefined,
     dryRun: flags.has("dry-run"),
     replaceExistingAuth: flags.has("replace-existing-auth"),
+    setCatchAll: flags.has("set-catch-all"),
   });
   process.stdout.write(`${result.text}\n`);
   if (!result.ok) process.exitCode = 1;
@@ -702,7 +874,7 @@ function parseFlags(args: string[]): Map<string, string | true> {
     if (!arg?.startsWith("--")) throw new InstallError(`Unexpected argument: ${arg}`);
     const name = arg.slice(2);
     const next = args[index + 1];
-    if (name === "dry-run" || name === "replace-existing-auth" || name === "help") {
+    if (name === "dry-run" || name === "replace-existing-auth" || name === "set-catch-all" || name === "help") {
       flags.set(name, true);
       continue;
     }
