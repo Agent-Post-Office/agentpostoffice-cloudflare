@@ -222,8 +222,25 @@ function addressPart(value: string, part: string): string {
 }
 
 function globMatches(value: string, pattern: string): boolean {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "u").test(value);
+  const valuePoints = Array.from(value);
+  const patternPoints = Array.from(pattern);
+  const columns = patternPoints.length + 1;
+  let previous = new Array<boolean>(columns).fill(false);
+  previous[0] = true;
+  for (let column = 1; column < columns; column += 1) {
+    previous[column] = patternPoints[column - 1] === "*" && previous[column - 1] === true;
+  }
+  for (let row = 1; row <= valuePoints.length; row += 1) {
+    const current = new Array<boolean>(columns).fill(false);
+    const character = valuePoints[row - 1];
+    for (let column = 1; column < columns; column += 1) {
+      const token = patternPoints[column - 1];
+      if (token === "*") current[column] = current[column - 1] === true || previous[column] === true;
+      else if ((token === "?" || token === character) && previous[column - 1] === true) current[column] = true;
+    }
+    previous = current;
+  }
+  return previous[columns - 1] === true;
 }
 
 function tagName(args: Node[], names: string[]): string | undefined {
