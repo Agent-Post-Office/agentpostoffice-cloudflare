@@ -346,7 +346,7 @@ Raw messages, full parsed bodies, and attachments remain indefinitely until expl
 - Do not log subjects, bodies, attachment content, bearer tokens, or raw email addresses in application logs by default. Prefer generated IDs.
 - Do not accept browser credentials via query strings. No browser UI or permissive CORS policy is required.
 - Do not advertise malware scanning, guaranteed delivery, exactly-once message handling, or a spam filter that catches every message or deletes mail.
-- Inbound scoring runs in the operator's Worker with `@agent-post-office/spam-filter` 0.1.1 (Apache-2.0). It stores a verdict, score, and reasons, can add a `spam` label or move mail to the spam folder, and does not delete or silently drop mail, including mail that passed DKIM.
+- Inbound scoring runs in the operator's Worker with `@agent-post-office/spam-filter` 0.2.1 (Apache-2.0). It stores a verdict, score, and reasons, can add a `spam` label or move mail to the spam folder, and does not delete or silently drop mail, including mail that passed DKIM.
 
 There is no Agent Post Office-operated central service. Message bodies and attachments are stored in the operator's Cloudflare account. Cloudflare necessarily processes the mail and currently retains per-event Email Service analytics for 31 days, including sender, recipient, subject, message ID, status, and error details. Documentation must disclose this platform metadata boundary instead of claiming that no third party receives message data.
 
