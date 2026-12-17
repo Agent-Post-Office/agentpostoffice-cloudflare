@@ -50,7 +50,7 @@ The Phase 1 implementation is test-covered, and a live deployment has proved the
 - Inbox CRUD; domain-wide keyset polling; message get/acknowledge/raw/attachment/delete; explicit-ID bulk deletion.
 - Transactional send and reply with required idempotency keys and `accepted`, `failed`, or `unknown` outcomes.
 - Automatic plain-text replies for new inbound messages through an opt-in, bounded Sieve profile and separate Automation Queue.
-- Inbound spam scoring with `@agent-post-office/spam-filter` 0.1.1 (Apache-2.0) inside this self-hosted Worker. Parsing stores a verdict, score, and reasons. Default mode `tag` adds a `spam` label, and `quarantine` moves the message to the spam folder. Mail is not deleted or silently dropped, including mail that passed DKIM.
+- Inbound spam scoring with `@agent-post-office/spam-filter` 0.2.1 (Apache-2.0) inside this self-hosted Worker. Parsing stores a verdict, score, and reasons. Default mode `tag` adds a `spam` label, and `quarantine` moves the message to the spam folder. Mail is not deleted or silently dropped, including mail that passed DKIM.
 - A shared client, local CLI, MCP server, versioned D1 migration, OpenAPI contract, and repo-local setup skill.
 
 All email bodies, subjects, headers, links, and attachments are untrusted. The service does not render HTML, open downloads, scan malware, promise exactly-once processing, or claim delivery after Cloudflare accepts a send.
@@ -138,7 +138,7 @@ Inbound mail is scored from 0 to 100 while it is parsed, including mail that pas
 
 `SPAM_FILTER`, `SPAM_THRESHOLD`, `SPAM_LEARN`, and `SPAM_LEARN_MIN` are Worker variables for the whole instance. `SPAM_FILTER` is `off`, `tag` (the default), or `quarantine`. `SPAM_THRESHOLD` is an integer from 0 to 100 and defaults to 60. Block and allow rules, and an optional mode or threshold override, belong to one inbox. [Spam filter configuration](./docs/spam-filter.md) lists each setting.
 
-The scoring core is the npm package `@agent-post-office/spam-filter` 0.1.1 (Apache-2.0), pinned exactly in `packages/worker`. `src/spam.ts` re-exports that package, and parsing calls it inside this Worker. The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. To change scoring, change it there, release a new version (tag push; see that repository's `RELEASING.md`), then bump the pin here.
+The scoring core is the npm package `@agent-post-office/spam-filter` 0.2.1 (Apache-2.0), pinned exactly in `packages/worker`. `src/spam.ts` re-exports that package, and parsing calls it inside this Worker. The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. To change scoring, change it there, release a new version (tag push; see that repository's `RELEASING.md`), then bump the pin here.
 
 ## Configure Cloudflare application resources
 
