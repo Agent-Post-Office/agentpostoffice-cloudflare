@@ -216,11 +216,28 @@ async function deliver(
   }
 }
 
+const HEADER_LINE_BREAK = /[\u0000\r\n\u2028\u2029]+/g;
+
+function singleLine(value: string): string {
+  return value.replace(HEADER_LINE_BREAK, " ");
+}
+
 export function sendEmail(
   message: Parameters<Env["EMAIL"]["send"]>[0],
   env: Env,
 ): ReturnType<Env["EMAIL"]["send"]> {
-  return env.EMAIL.send(message);
+  const from = typeof message.from === "object" && typeof message.from.name === "string"
+    ? { ...message.from, name: singleLine(message.from.name) }
+    : message.from;
+  return env.EMAIL.send({
+    ...message,
+    from,
+    subject: singleLine(message.subject),
+    ...(message.replyTo !== undefined ? { replyTo: singleLine(message.replyTo) } : {}),
+    ...(message.headers
+      ? { headers: Object.fromEntries(Object.entries(message.headers).map(([name, value]) => [name, singleLine(value)])) }
+      : {}),
+  });
 }
 
 export async function sendAutomationReply(

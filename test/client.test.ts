@@ -114,4 +114,14 @@ describe("AgentPostOfficeClient", () => {
     await expect(client.listInboxes()).rejects.toMatchObject<Partial<AgentPostOfficeError>>({ status: 403, code: "insufficient_scope" });
     await expect(client.listInboxes()).rejects.not.toThrow(/super-secret/);
   });
+
+  it("accepts https and loopback http, and rejects cleartext to any other host", () => {
+    const fetchMock = vi.fn() as typeof fetch;
+    const accepted = ["https://inbox.example", "http://localhost", "http://127.0.0.1", "http://[::1]"];
+    for (const baseUrl of accepted) {
+      expect(() => new AgentPostOfficeClient({ baseUrl, token: "secret", fetch: fetchMock }), baseUrl).not.toThrow();
+    }
+    expect(() => new AgentPostOfficeClient({ baseUrl: "http://example.com", token: "secret", fetch: fetchMock }))
+      .toThrow(/https:\/\/[\s\S]*loopback/i);
+  });
 });

@@ -2,7 +2,7 @@
 
 Inbound mail is scored while it is parsed. The score is additive, from 0 to 100. A score greater than or equal to the threshold is spam. With the default threshold, 59 is ham and 60 is spam.
 
-The scorer is the npm package `@agent-post-office/spam-filter`, pinned exactly in `packages/worker/package.json` (currently `0.1.1`). The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. Rules, weights, tokenization, and Bayes live there. The Worker keeps the D1 schema, marks, block and allow lists, and backfill, and calls the package to score and to compute training deltas. To change scoring, change it in that repository, release a new version (tag push; see its `RELEASING.md`), then bump the exact pin here.
+The scorer is the npm package `@agent-post-office/spam-filter`, pinned exactly in `packages/worker/package.json` (currently `0.2.1`). The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. Rules, weights, tokenization, and Bayes live there. The Worker keeps the D1 schema, marks, block and allow lists, and backfill, and calls the package to score and to compute training deltas. To change scoring, change it in that repository, release a new version (tag push; see its `RELEASING.md`), then bump the exact pin here.
 
 Mail the filter flags in `tag` or `quarantine` mode does not enter the Sieve automation queue. A later automation task also returns before sending when the message is in the spam folder or carries the `spam` label. `off` stores the score and leaves that queue unchanged.
 

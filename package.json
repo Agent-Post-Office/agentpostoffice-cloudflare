@@ -23,6 +23,7 @@
     "dev": "npm --workspace @agentpostoffice/worker run dev",
     "deploy": "npm --workspace @agentpostoffice/worker run deploy",
     "config:generate": "tsx tools/configure.ts",
+    "dns:install": "tsx tools/dns-install.ts",
     "openapi:generate": "node tools/generate-openapi.mjs",
     "openapi:check": "node tools/generate-openapi.mjs --check"
   },

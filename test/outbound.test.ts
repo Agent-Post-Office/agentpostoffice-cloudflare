@@ -79,6 +79,26 @@ describe("Cloudflare Email Sending request", () => {
     expect(headers.References).not.toContain(synthetic);
   });
 
+  it("does not submit a stored subject or threading header that contains a line break", async () => {
+    const send = vi.fn(async () => ({ messageId: "cloudflare-message-id" }));
+    const env = outboundHarness(send, {
+      subject: "Hello\r\nBcc: person@example.com",
+      headers: {
+        "message-id": "<id@example.net>\r\nBcc: person@example.com",
+        references: "<earlier@example.net>",
+      },
+    });
+
+    await replyToMessage("msg_original", { text: "Reply body" }, "header-line-break-reply-key", auth(), env);
+
+    const request = send.mock.calls[0]?.[0] as { subject: string; headers: Record<string, string> };
+    expect(request.subject).toBe("Re: Hello Bcc: person@example.com");
+    expect(request.headers["In-Reply-To"]).toBe("<id@example.net> Bcc: person@example.com");
+    expect(request.headers.References).not.toMatch(/[\u0000\r\n\u2028\u2029]/);
+    expect(request.subject).not.toMatch(/[\u0000\r\n\u2028\u2029]/);
+    expect(JSON.stringify(request.headers)).not.toMatch(/[\u0000\r\n\u2028\u2029]/);
+  });
+
   it("keeps a sender Message-ID that merely resembles an unsent local id", async () => {
     const senderId = "<msg_000000000bbbbbbbbbbbbbbbbbbbbbbbb@example.net>";
     const send = vi.fn(async () => ({ messageId: "<next@mail.example.com>" }));
@@ -100,7 +120,12 @@ function auth(): AuthContext {
 
 function outboundHarness(
   send: ReturnType<typeof vi.fn>,
-  message: { headers?: Record<string, string>; cloudflare_message_id?: string | null; thread_id?: string | null } = {},
+  message: {
+    headers?: Record<string, string>;
+    cloudflare_message_id?: string | null;
+    thread_id?: string | null;
+    subject?: string;
+  } = {},
 ): Env {
   const original = {
     id: "msg_original",
@@ -109,7 +134,7 @@ function outboundHarness(
     envelope_from: "sender@example.net",
     envelope_to: "receive@mail.example.com",
     reply_to: null,
-    subject: "Original",
+    subject: message.subject ?? "Original",
     parse_status: "ready",
     cloudflare_message_id: message.cloudflare_message_id ?? null,
     thread_id: message.thread_id ?? null,

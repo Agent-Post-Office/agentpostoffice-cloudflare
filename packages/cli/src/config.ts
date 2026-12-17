@@ -5,6 +5,29 @@ import { dirname, join } from "node:path";
 
 const SERVICE = "agentpostoffice";
 const ACCOUNT = "default";
+// Keep this rule aligned with packages/client/src/index.ts. Startup must not import the client package.
+const INSECURE_BASE_URL =
+  "baseUrl must use https://. http:// is allowed only for loopback hosts (localhost, 127.0.0.0/8, [::1])";
+
+function assertSecureBaseUrl(baseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error(INSECURE_BASE_URL);
+  }
+  if (url.protocol === "https:" && url.hostname) return;
+  if (url.protocol === "http:" && isLoopbackHostname(url.hostname)) return;
+  throw new Error(INSECURE_BASE_URL);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host === "::1") return true;
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
 
 export interface LocalConfig {
   baseUrl: string;
@@ -39,6 +62,7 @@ export async function readTokenFromStdin(
 }
 
 export async function saveConfig(baseUrl: string, token: string): Promise<void> {
+  assertSecureBaseUrl(baseUrl);
   const normalizedUrl = new URL(baseUrl).toString().replace(/\/$/, "");
   await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
   const temporaryPath = `${configPath}.${process.pid}.tmp`;

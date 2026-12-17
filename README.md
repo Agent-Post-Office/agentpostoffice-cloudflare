@@ -50,6 +50,7 @@ The Phase 1 implementation is test-covered, and a live deployment has proved the
 - Inbox CRUD; domain-wide keyset polling; message get/acknowledge/raw/attachment/delete; explicit-ID bulk deletion.
 - Transactional send and reply with required idempotency keys and `accepted`, `failed`, or `unknown` outcomes.
 - Automatic plain-text replies for new inbound messages through an opt-in, bounded Sieve profile and separate Automation Queue.
+- Inbound spam scoring with `@agent-post-office/spam-filter` 0.2.1 (Apache-2.0) inside this self-hosted Worker. Parsing stores a verdict, score, and reasons. Default mode `tag` adds a `spam` label, and `quarantine` moves the message to the spam folder. Mail is not deleted or silently dropped, including mail that passed DKIM.
 - A shared client, local CLI, MCP server, versioned D1 migration, OpenAPI contract, and repo-local setup skill.
 
 All email bodies, subjects, headers, links, and attachments are untrusted. The service does not render HTML, open downloads, scan malware, promise exactly-once processing, or claim delivery after Cloudflare accepts a send.
@@ -65,7 +66,7 @@ See [the complete Phase 0 matrix](./docs/PHASE-0.md) for current proof boundarie
 
 ## Security roadmap and cost watch
 
-**APO-SEC-005 is an accepted MVP risk.** A public Worker can receive valid-looking invalid bearer tokens that still cause D1 lookups, and a known active mailbox can receive repeated large messages that consume Workers, R2, D1, and Queue resources. Application quotas, spam filtering, and automatic traffic blocking remain roadmap work rather than hidden MVP behavior.
+**APO-SEC-005 is an accepted MVP risk.** A public Worker can receive valid-looking invalid bearer tokens that still cause D1 lookups, and a known active mailbox can receive repeated large messages that consume Workers, R2, D1, and Queue resources. Application quotas and automatic traffic blocking remain roadmap work rather than hidden MVP behavior. The spam filter scores mail and can label it or move it to the spam folder. It does not reject, delete, or silently drop a message, so it does not cap ingress cost.
 
 Roadmap items:
 
@@ -133,30 +134,30 @@ TDD is mandatory for new behavior; see [AGENTS.md](./AGENTS.md).
 
 ## Spam filter
 
-Inbound mail is scored from 0 to 100 while it is parsed. A score greater than or equal to the threshold is spam. The default threshold is 60. The filter never drops or deletes mail, and scoring fails open.
+Inbound mail is scored from 0 to 100 while it is parsed, including mail that passed DKIM. The default score is additive content rules plus Authentication-Results weights. A DKIM pass adds no points and does not by itself decide the verdict. A score greater than or equal to the threshold is spam. The default threshold is 60. The filter never drops or deletes mail, and scoring fails open. It does not catch every spam message.
 
-`SPAM_FILTER`, `SPAM_THRESHOLD`, `SPAM_LEARN`, and `SPAM_LEARN_MIN` are Worker variables for the whole instance. Block and allow rules, and an optional mode or threshold override, belong to one inbox. [Spam filter configuration](./docs/spam-filter.md) lists each setting.
+`SPAM_FILTER`, `SPAM_THRESHOLD`, `SPAM_LEARN`, and `SPAM_LEARN_MIN` are Worker variables for the whole instance. `SPAM_FILTER` is `off`, `tag` (the default), or `quarantine`. `SPAM_THRESHOLD` is an integer from 0 to 100 and defaults to 60. Block and allow rules, and an optional mode or threshold override, belong to one inbox. [Spam filter configuration](./docs/spam-filter.md) lists each setting.
 
-The scoring core is the npm package `@agent-post-office/spam-filter`, pinned exactly in `packages/worker`. The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. To change scoring, change it there, release a new version (tag push; see that repository's `RELEASING.md`), then bump the pin here.
+The scoring core is the npm package `@agent-post-office/spam-filter` 0.2.1 (Apache-2.0), pinned exactly in `packages/worker`. `src/spam.ts` re-exports that package, and parsing calls it inside this Worker. The source of truth is https://github.com/Agent-Post-Office/agent-post-office-spam-filter. To change scoring, change it there, release a new version (tag push; see that repository's `RELEASING.md`), then bump the pin here.
 
 ## Configure Cloudflare application resources
 
 Do not run this against an account until you have reviewed [docs/INSTALL.md](./docs/INSTALL.md) and [docs/PHASE-0.md](./docs/PHASE-0.md).
 
-The installation guide offers two supported Cloudflare setup paths:
-
-1. **Manual dashboard path:** the operator reviews and confirms Email Sending, Email Routing, DNS, and the catch-all-to-Worker rule in the Cloudflare dashboard.
-2. **Agent-assisted path:** a local agent uses Wrangler and a scoped Cloudflare credential to provision and deploy resources, prints the proposed routing changes, and pauses for explicit approval before changing DNS or routing.
-
-Both paths use the same self-hosted Worker, D1, R2, Queue, and application-token setup. The difference is who performs the Cloudflare Email Service onboarding. Manual DNS entry is not recommended because Cloudflare generates the DKIM key and manages the Email Service records.
+The default email DNS setup is Path B, `npm run dns:install`. It sets the catch-all Worker rule before enabling Email Routing, onboards Email Sending, and creates missing sending records. `--dry-run` prints the plan and writes nothing. The manual dashboard remains available as Path A in the installation reference. Manual entry of generated DKIM records is not the setup path, because Cloudflare generates the DKIM key. The mail domain is the zone name.
 
 ```bash
-npm run config:generate -- --mail-domain mail.example.com
+npm run config:generate -- --mail-domain example.com
 ```
 
-The helper authenticates Wrangler, inspects/reuses or creates D1, R2, Queue, and DLQ resources, writes the ignored `packages/worker/wrangler.jsonc`, and applies migrations. It does not silently activate MX or routing.
+The helper authenticates Wrangler, inspects/reuses or creates D1, R2, Queue, and DLQ resources, writes the ignored `packages/worker/wrangler.jsonc`, and applies migrations. It does not activate MX or routing. After deploy and the first inbox, review and apply email DNS for that same zone:
 
-See [Agent Post Office installation](./docs/INSTALL-REFERENCE.md#choose-a-cloudflare-setup-path) for the dashboard walkthrough, agent prompt contract, Wrangler commands, permissions, and approval boundaries.
+```bash
+npm run dns:install -- --mail-domain example.com --dry-run
+npm run dns:install -- --mail-domain example.com
+```
+
+See [Agent Post Office installation](./docs/INSTALL.md) for the commands, the least-privilege token permissions, and the manual steps that remain.
 
 ## Upgrade existing deployments
 
@@ -175,7 +176,7 @@ npx wrangler login
 npx wrangler whoami
 ```
 
-A custom API token must be restricted to the intended account and zone. The setup path needs Workers Scripts, D1, R2, Queues, Email Sending, Zone Read, Zone Settings, and Email Routing Rules edit capabilities. General DNS Edit is only needed when the agent must directly replace an existing non-Cloudflare record. Never paste the token into chat, source, Wrangler variables, or evidence files.
+A custom API token must be restricted to the intended account and zone. Deploy still needs Workers Scripts, D1, R2, and Queues edit. `dns:install` needs Workers Scripts Read, Email Sending Edit, Zone Read, Zone Settings Edit, Email Routing Rules Edit, DNS Read, and DNS Edit. The installer creates missing sending records and does not delete DNS records. Never paste the token into chat, source, Wrangler variables, or evidence files.
 
 Run the local gates before touching Cloudflare:
 
@@ -227,7 +228,7 @@ First follow the [migration checklist](./docs/INSTALL-REFERENCE.md#custom-domain
 
 Cloudflare refuses managed routing activation while a non-Cloudflare apex MX exists. Remove only the explicitly approved conflicting MX, enable routing immediately, and restore the previous MX if activation fails. Verify both Cloudflare state and public DNS afterward.
 
-Wrangler 4.110.0 has an important limitation: it rejects `worker` actions for catch-all rules in local argument validation even though Cloudflare's Email Routing API accepts them. Configure the catch-all Worker action through the dashboard or supported API; do not substitute a `drop` or forwarding rule.
+Wrangler 4.110.0 rejects `worker` actions for catch-all rules in its own CLI validation. `npm run dns:install` calls the Email Routing API directly and sets the catch-all to the Worker. It does not substitute a `drop` or forwarding rule.
 
 #### Keep one address in Google Workspace
 
@@ -389,7 +390,7 @@ ON CONFLICT(inbox_id) DO UPDATE SET
   updated_at = excluded.updated_at;
 ```
 
-`POST /v1/messages/{id}/mark-spam` and `POST /v1/messages/{id}/mark-not-spam` require `messages:update`. They move `folder` and add or remove the `spam` label. Optional `also_block_sender`, `also_block_domain`, `also_allow_sender`, and `also_allow_domain` edit that inbox's learned lists in `inbox_spam_rules` and also require `inboxes:manage`. If the list scope is missing, the message stays where it was.
+`POST /v1/messages/{id}/mark-spam` and `POST /v1/messages/{id}/mark-not-spam` require `messages:update`. They move `folder`, add or remove the `spam` label, set the verdict, and append `operator_mark` to the stored reasons. They leave the score unchanged. Optional `also_block_sender`, `also_block_domain`, `also_allow_sender`, and `also_allow_domain` edit that inbox's block and allow rules in `inbox_spam_rules` and also require `inboxes:manage`. If the list scope is missing, the message stays where it was. The MCP tools `mark_spam` and `mark_not_spam` call the same routes.
 
 ```bash
 curl -sS -X POST https://agentpostoffice.example.workers.dev/v1/messages/msg_123/mark-spam \

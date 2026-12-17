@@ -86,7 +86,7 @@ No evidence of SQL injection, token-in-URL handling, cross-mailbox authorization
 
 - Every syntactically valid bearer attempt causes a D1 lookup before rejection (`packages/worker/src/auth.ts:14-29`), with no application or platform rate-limit configuration in the repository.
 - Any sender who knows an active mailbox can submit messages up to 10 MiB, causing full buffering, R2 storage, D1 writes, Queue work, MIME parsing, parsed-object storage, and attachment hashing (`packages/worker/src/inbound.ts:13-90`; `packages/worker/src/queue.ts:24-117`).
-- Retention is indefinite and the project explicitly does not provide spam filtering or quotas (`README.md:43-56`; `docs/SECURITY.md:11-13`).
+- Retention is indefinite and application quotas are absent. Inbound mail is scored in the operator's Worker. A spam verdict can add a `spam` label or move the message to the spam folder. The filter does not reject, delete, or silently drop mail, including mail that passed DKIM, so it does not limit ingress cost (`README.md` security roadmap; `docs/SECURITY.md`).
 
 **Risk:** Invalid-token floods can generate D1 cost/latency, while mail bombs to a known mailbox can consume storage, Queue, CPU/memory, and operator attention. The 10 MiB per-message cap limits individual requests but not aggregate abuse.
 

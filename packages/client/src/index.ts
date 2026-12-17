@@ -80,6 +80,30 @@ export interface ListMessageOptions {
   cursor?: string;
 }
 
+// Keep this rule aligned with packages/cli/src/config.ts. The CLI cannot import it at startup.
+const INSECURE_BASE_URL =
+  "baseUrl must use https://. http:// is allowed only for loopback hosts (localhost, 127.0.0.0/8, [::1])";
+
+function assertSecureBaseUrl(baseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error(INSECURE_BASE_URL);
+  }
+  if (url.protocol === "https:" && url.hostname) return;
+  if (url.protocol === "http:" && isLoopbackHostname(url.hostname)) return;
+  throw new Error(INSECURE_BASE_URL);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host === "::1") return true;
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
 export class AgentPostOfficeError extends Error {
   constructor(
     public readonly status: number,
@@ -100,7 +124,7 @@ export class AgentPostOfficeClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.token = options.token;
     this.fetchImplementation = options.fetch || globalThis.fetch;
-    if (!/^https?:\/\//.test(this.baseUrl)) throw new Error("baseUrl must be an absolute HTTP(S) URL");
+    assertSecureBaseUrl(this.baseUrl);
     if (!this.token) throw new Error("token is required");
   }
 
